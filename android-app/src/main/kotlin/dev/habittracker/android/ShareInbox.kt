@@ -30,6 +30,8 @@ import java.time.ZoneId
     val autoSave: Boolean = false,
     val habit: HabitContent? = null,
     val reviewWarning: String? = null,
+    val ownerUserId: String? = null,
+    val ownerServerUrl: String? = null,
 )
 class ShareInbox(private val context: Context) {
     private val directory=File(context.filesDir,"incoming").apply {mkdirs()}
@@ -62,6 +64,10 @@ class ShareInbox(private val context: Context) {
             throw error
         }
     }
+    private fun owner(): Pair<String?, String?> {
+        val preferences = SessionPreferences(context.applicationContext)
+        return preferences.current()?.userId to preferences.url().trimEnd('/').takeIf { it.isNotBlank() }
+    }
     @Synchronized fun receiveDraftLink(link: String) {
         val content = contentDraftFromLink(link, ZoneId.systemDefault().id)
         val id = UUID.nameUUIDFromBytes("habit-tracker-import:${link.trim()}".toByteArray(Charsets.UTF_8)).toString()
@@ -70,11 +76,13 @@ class ShareInbox(private val context: Context) {
         val task = content as? TaskContent
         val note = content as? NoteContent
         val habit = content as? HabitContent
-        store(drafts.value + SharedDraft(id, content.title, task?.description ?: note?.text ?: habit?.description.orEmpty(), emptyList(), task, note, autoSave = true, habit = habit))
+        val (ownerUserId, ownerServerUrl) = owner()
+        store(drafts.value + SharedDraft(id, content.title, task?.description ?: note?.text ?: habit?.description.orEmpty(), emptyList(), task, note, autoSave = true, habit = habit, ownerUserId = ownerUserId, ownerServerUrl = ownerServerUrl))
     }
     @Synchronized fun receive(intent: Intent) {
         require(intent.action in setOf(Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE))
         require(drafts.value.size<10){"Сначала сохрани или отклони предыдущие отправки"}
+        val (draftOwnerUserId,draftOwnerServerUrl)=owner()
         var storedBytes=directory.listFiles().orEmpty().sumOf {it.length()}
         val text=intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: (0 until (intent.clipData?.itemCount ?: 0)).mapNotNull {intent.clipData?.getItemAt(it)?.text?.toString()}.joinToString("\n");require(text.length<=1_000_000)
         val subject=intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().take(300)
@@ -98,7 +106,7 @@ class ShareInbox(private val context: Context) {
             }
             require(text.isNotBlank() || copied.isNotEmpty()) {"Нет текста или файлов для сохранения"}
             val imported = importText(subject, text, copied)
-            store(drafts.value + imported.copy(id = UUID.randomUUID().toString(), files = copied))
+            store(drafts.value + imported.copy(id = UUID.randomUUID().toString(), files = copied, ownerUserId = draftOwnerUserId, ownerServerUrl = draftOwnerServerUrl))
         }catch(e: Exception){copied.forEach {File(it.path).delete()};throw e}
     }
 

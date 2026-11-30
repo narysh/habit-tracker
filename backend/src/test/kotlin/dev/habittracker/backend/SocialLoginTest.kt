@@ -18,7 +18,7 @@ class SocialLoginTest {
     private lateinit var pg: EmbeddedPostgres
     private lateinit var store: Store
     private val stateKey=ByteArray(32) { 0x5a }
-    @BeforeAll fun start(){pg=EmbeddedPostgres.builder().setPort(0).start();store=Store(pg.getJdbcUrl("postgres","postgres"),"postgres","")}
+    @BeforeAll fun start(){pg=testPostgresBuilder().setPort(0).start();store=Store(pg.getJdbcUrl("postgres","postgres"),"postgres","")}
     @AfterAll fun stop(){store.close();pg.close()}
     private fun config(provider: String)=ProviderConfig(provider,provider,"test-client","test-secret","https://app.test/auth/social/$provider/callback")
     @Test fun `all provider adapters bind state and both PKCE keys and consume results once`() {

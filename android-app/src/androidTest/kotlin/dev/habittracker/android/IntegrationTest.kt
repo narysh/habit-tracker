@@ -9,6 +9,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.lifecycle.ViewModelProvider
 import dev.habittracker.shared.*
 import kotlinx.coroutines.*
 import org.junit.Rule
@@ -218,6 +219,33 @@ class IntegrationTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(15000) { compose.onAllNodesWithText("Войди, чтобы синхронизировать данные").fetchSemanticsNodes().isNotEmpty() }
+        }
+    }
+    @Test fun unsavedEditorDraftIsNotShownOrSavedAfterSwitchingAccounts() {
+        val accountA=account()
+        val accountB=Api(TestServer.url).post<Credentials,Session>("/api/v1/auth/register",Credentials("${UUID.randomUUID()}@device.test","test-password-123"))
+        lateinit var vm: AppViewModel
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { vm=ViewModelProvider(it)[AppViewModel::class.java] }
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("Сегодня").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithContentDescription("Добавить").performClick()
+            compose.onNodeWithText("Задачу").performClick()
+            compose.onNodeWithText("Название").performTextInput("Черновик аккаунта A")
+
+            vm.logout()
+            compose.waitUntil(10_000) { vm.session.value==null }
+            vm.login(TestServer.url,accountB.email,"test-password-123",false)
+            compose.waitUntil(15_000) { vm.session.value?.userId==accountB.userId }
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("Сегодня").fetchSemanticsNodes().isNotEmpty() }
+
+            compose.onNodeWithText("Черновик аккаунта A").assertDoesNotExist()
+            runBlocking(Dispatchers.IO) {
+                assertNull(app.repository()!!.dao.items().firstOrNull { row ->
+                    WireJson.decodeFromString<Item>(row.localJson).content.title=="Черновик аккаунта A"
+                })
+            }
+            assertNotEquals(accountA.userId,accountB.userId)
+            vm.logout()
         }
     }
     @Test fun reconnectKeepsOfflineQueueFilesAndRejectsAnotherAccount()=runBlocking(Dispatchers.IO) {

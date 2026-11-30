@@ -78,6 +78,19 @@ val WireJson = Json { encodeDefaults = true; ignoreUnknownKeys = true; classDisc
 )
 @Serializable enum class MutationStatus { APPLIED, CONFLICT, REJECTED }
 @Serializable data class MutationResult(val operationId: String, val status: MutationStatus, val item: Item? = null, val message: String? = null)
+@Serializable data class PendingMcpAction(
+    val id: String,
+    val itemId: String,
+    val title: String,
+    val itemType: String,
+    val expectedVersion: Long,
+    val createdAt: String,
+    val expiresAt: String,
+    val action: String = "DELETE",
+    val originalContent: Content? = null,
+    val proposedContent: Content? = null,
+    val status: String = "PENDING",
+)
 @Serializable data class SyncRequest(val mutations: List<Mutation> = emptyList(), val cursor: Long = 0)
 @Serializable data class SyncResponse(val results: List<MutationResult>, val changes: List<Item>, val nextCursor: Long, val hasMore: Boolean)
 @Serializable data class Credentials(val email: String, val password: String)

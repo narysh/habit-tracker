@@ -46,6 +46,42 @@ class Repository(val app: HabitApplication,val session: Session,private val auto
         }
         if(notify){scheduleSync(); Reminders.reschedule(app,this); TrackerWidget.updateAll(app)}
     }
+    suspend fun retryRejected(itemId: String) {
+        transaction {
+            val failed=requireNotNull(dao.pending(itemId)?.takeIf { it.error!=null }) { "Отклонённую операцию не удалось найти" }
+            require(dao.item(itemId)!=null) { "Локальная запись не найдена" }
+            require(dao.conflict(itemId)==null) { "Сначала разреши конфликт этой записи" }
+            val operation=WireJson.decodeFromString<Mutation>(failed.operationJson)
+            dao.pending(failed.copy(operationJson=WireJson.encodeToString(operation.copy(operationId=UUID.randomUUID().toString())),error=null))
+        }
+        scheduleSync(); Reminders.reschedule(app,this); TrackerWidget.updateAll(app)
+    }
+    suspend fun moveRejectedToConflict(itemId: String) {
+        transaction {
+            requireNotNull(dao.pending(itemId)?.takeIf { it.error!=null }) { "Отклонённую операцию не удалось найти" }
+            val row=requireNotNull(dao.item(itemId)) { "Локальная запись не найдена" }
+            require(dao.conflict(itemId)==null) { "Конфликт этой записи уже открыт" }
+            dao.conflict(Conflict(itemId,row.localJson,row.serverJson))
+            dao.removePending(itemId)
+        }
+        Reminders.reschedule(app,this); TrackerWidget.updateAll(app)
+    }
+    suspend fun discardRejected(itemId: String) {
+        transaction {
+            val failed=requireNotNull(dao.pending(itemId)?.takeIf { it.error!=null }) { "Отклонённую операцию не удалось найти" }
+            require(dao.conflict(itemId)==null) { "Сначала разреши конфликт этой записи" }
+            val row=requireNotNull(dao.item(itemId)) { "Локальная запись не найдена" }
+            val serverJson=row.serverJson
+            val operation=WireJson.decodeFromString<Mutation>(failed.operationJson)
+            if(operation.baseVersion>0) {
+                val server=requireNotNull(serverJson) { "Нет сохранённой версии сервера. Синхронизируй данные и повтори." }
+                dao.item(LocalItem(itemId,server,server))
+            } else dao.removeItem(itemId)
+            dao.removePending(itemId)
+        }
+        cleanupDetachedAttachmentCopies()
+        scheduleSync(); Reminders.reschedule(app,this); TrackerWidget.updateAll(app)
+    }
     suspend fun applyPlan(item: Item) {
         val plan=item.content as WeekPlanContent
         synchronize()
@@ -69,12 +105,14 @@ class Repository(val app: HabitApplication,val session: Session,private val auto
             if(keepLocal) {
                 dao.item(LocalItem(local.id,WireJson.encodeToString(local.copy(version=remote?.version ?: 0)),conflict.remoteJson))
                 dao.pending(PendingMutation(local.id,WireJson.encodeToString(Mutation(UUID.randomUUID().toString(),local.id,remote?.version ?: 0,local.content,local.deleted))))
+            } else if(remote==null) {
+                dao.removeItem(local.id); dao.removePending(local.id)
             } else {
-                val selected = remote ?: local.copy(deleted=true)
-                dao.item(LocalItem(local.id,WireJson.encodeToString(selected),conflict.remoteJson)); dao.removePending(local.id)
+                dao.item(LocalItem(local.id,WireJson.encodeToString(remote),conflict.remoteJson)); dao.removePending(local.id)
             }
             dao.removeConflict(local.id)
         }
+        if(!keepLocal && conflict.remoteJson==null) cleanupDetachedAttachmentCopies()
         scheduleSync(); Reminders.reschedule(app,this); TrackerWidget.updateAll(app)
     }
     suspend fun synchronize() = mutex.withLock {

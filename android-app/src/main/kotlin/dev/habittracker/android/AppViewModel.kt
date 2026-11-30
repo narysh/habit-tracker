@@ -38,13 +38,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val authError=MutableStateFlow<String?>(null)
     val busy=MutableStateFlow(false)
     val syncStatus=MutableStateFlow("Подключение…")
+    val reauthenticationRequired=MutableStateFlow(false)
     val serverUrl=MutableStateFlow(app.preferences.url())
     val providers=MutableStateFlow<List<SocialProviderInfo>>(emptyList())
     val socialBusy=MutableStateFlow(false)
     val backupPreview=MutableStateFlow<BackupPreview?>(null)
     val reminderSettings=MutableStateFlow(Reminders.settings(app))
+    val pendingMcpActions=MutableStateFlow<List<PendingMcpAction>>(emptyList())
     private var socialJob: Job?=null
     init { if(session.value!=null) { periodic(); synchronize() } }
+    private fun clearPrivatePreviewForAccountChange(newUserId: String,newServerUrl: String) {
+        if(session.value?.userId!=newUserId || app.preferences.url().trimEnd('/')!=newServerUrl.trimEnd('/')) {
+            backupPreview.value?.archive?.delete()
+            backupPreview.value=null
+        }
+    }
     suspend fun findServer() {
         try { prepareConnection() }
         catch(e: java.io.IOException) { syncStatus.value="Нет связи с сервером. Повторим автоматически." }
@@ -92,7 +100,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     val result=api.post<SocialPoll,SocialResult>("/api/v1/auth/social/poll",SocialPoll(attempt.id,verifier))
                     currentCoroutineContext().ensureActive()
                     when(result.status) {
-                        "DONE"->{val signedIn=requireNotNull(result.session);app.preferences.save(signedIn,url,automatic=automatic);repository.value=app.repository();session.value=signedIn;periodic();refreshFromServer();return@launch}
+                        "DONE"->{val signedIn=requireNotNull(result.session);clearPrivatePreviewForAccountChange(signedIn.userId,url);app.preferences.save(signedIn,url,automatic=automatic);repository.value=app.repository();session.value=signedIn;periodic();refreshFromServer();return@launch}
                         "LINKED"->{prepareConnection();message.value="Способ входа привязан";return@launch}
                         "FAILED"->throw IllegalStateException(result.message ?: "Вход отменён")
                     }
@@ -136,6 +144,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val email=requireNotNull(session.value).email
                 val result=Api(normalized).post<Credentials,Session>("/api/v1/auth/login",Credentials(email,password))
                 app.preferences.reconnect(result,normalized)
+                backupPreview.value?.archive?.delete(); backupPreview.value=null
                 serverUrl.value=normalized
                 repository.value=app.repository(); session.value=result
                 periodic(); refreshFromServer()
@@ -152,6 +161,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val normalized=(if(automatic) prepareConnection() else url).trim().trimEnd('/')
                 val result=Api(normalized).post<Credentials,Session>("/api/v1/auth/${if(register) "register" else "login"}",Credentials(email.trim(),password))
                 UUID.fromString(result.userId)
+                clearPrivatePreviewForAccountChange(result.userId,normalized)
                 app.preferences.save(result,normalized,automatic=automatic)
                 repository.value=app.repository(); session.value=result; periodic(); synchronize()
             } catch(e: CancellationException) {
@@ -174,38 +184,100 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         try {
             prepareConnection(refreshProviders=false)
             repository.value?.synchronize()
+            refreshPendingMcpActions()
+            reauthenticationRequired.value=false
             syncStatus.value="Синхронизировано · ${java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))}"
         } catch(e: NetworkFailure) {
+            reauthenticationRequired.value=e.status==401
             syncStatus.value=if(e.status==401) "Нужно войти снова — данные на телефоне сохранены" else "Ошибка сервера: ${e.status}"
         } catch (_: java.io.IOException) { syncStatus.value="Нет связи — изменения сохранены на телефоне" }
     }
-    fun save(content: Content,id: String=UUID.randomUUID().toString(),after: ()->Unit = {}) = action {
-        repository.value!!.save(content,id)
-        withContext(Dispatchers.Main) { after() }
+    suspend fun refreshPendingMcpActions() = withContext(Dispatchers.IO) {
+        val account=session.value ?: run { pendingMcpActions.value=emptyList();return@withContext }
+        val endpoint=app.preferences.url().trimEnd('/')
+        try {
+            val result=Api(endpoint) {
+                check(app.preferences.tokenFor(account.userId,endpoint)==account.token) { "Аккаунт или сервер изменился" }
+                account.token
+            }.get<List<PendingMcpAction>>("/api/v1/mcp/pending-actions")
+            if(session.value?.userId==account.userId && app.preferences.url().trimEnd('/')==endpoint) pendingMcpActions.value=result
+        } catch(e: NetworkFailure) {
+            if(e.status==401) reauthenticationRequired.value=true
+            if(e.status==404) pendingMcpActions.value=emptyList()
+        } catch(_: java.io.IOException) { }
     }
-    fun delete(item: Item) = action { repository.value!!.save(item.content,item.id,true) }
+    private fun resolveMcpAction(request: PendingMcpAction,decision: String) {
+        val account=session.value ?: return
+        val target=repository.value ?: return
+        val endpoint=app.preferences.url().trimEnd('/')
+        action {
+            try {
+                Api(endpoint) {
+                    check(session.value?.userId==account.userId && app.preferences.tokenFor(account.userId,endpoint)==account.token) { "Аккаунт или сервер изменился" }
+                    account.token
+                }.request("/api/v1/mcp/pending-actions/${request.id}/$decision","POST")
+                if(session.value?.userId==account.userId && app.preferences.url().trimEnd('/')==endpoint) target.synchronize()
+            } catch(e: Exception) {
+                refreshPendingMcpActions()
+                throw e
+            }
+            refreshPendingMcpActions()
+            message.value=when {
+                decision=="reject" -> "Запрос AI-клиента отклонён"
+                request.action=="DELETE" -> "Удаление выполнено после подтверждения"
+                else -> "Изменение применено после подтверждения"
+            }
+        }
+    }
+    fun approveMcpAction(request: PendingMcpAction)=resolveMcpAction(request,"approve")
+    fun rejectMcpAction(request: PendingMcpAction)=resolveMcpAction(request,"reject")
+    fun save(content: Content,id: String=UUID.randomUUID().toString(),after: ()->Unit = {}) {
+        val target=repository.value ?: return
+        action {
+        target.save(content,id)
+        withContext(Dispatchers.Main) { after() }
+        }
+    }
+    fun delete(item: Item) { val target=repository.value ?: return; action { target.save(item.content,item.id,true) } }
     fun complete(item: Item,completed: Boolean) { (item.content as? TaskContent)?.let { save(it.copy(completed=completed),item.id) } }
     fun mark(item: Item,date: LocalDate,completed: Boolean) { save(HabitMarkContent(item.id,date.toString(),completed),markId(item.id,date)) }
-    fun resolve(conflict: Conflict,keepLocal: Boolean) = action { repository.value!!.resolve(conflict,keepLocal) }
-    fun attach(noteId: String,uri: Uri) = action { repository.value!!.attach(noteId,uri) }
-    fun applyPlan(item: Item,after: ()->Unit) = action {
+    fun resolve(conflict: Conflict,keepLocal: Boolean) { val target=repository.value ?: return; action { target.resolve(conflict,keepLocal) } }
+    fun retryRejected(itemId: String) { val target=repository.value ?: return; action { target.retryRejected(itemId); message.value="Повтор отправки поставлен в очередь" } }
+    fun resolveRejected(itemId: String) { val target=repository.value ?: return; action { target.moveRejectedToConflict(itemId) } }
+    fun discardRejected(itemId: String) { val target=repository.value ?: return; action { target.discardRejected(itemId); message.value="Отклонённые изменения отменены" } }
+    fun attach(noteId: String,uri: Uri) { val target=repository.value ?: return; action { target.attach(noteId,uri) } }
+    fun applyPlan(item: Item,after: ()->Unit) {
+        val target=repository.value ?: return
+        action {
         busy.value=true
-        try {repository.value!!.applyPlan(item);message.value="План применён";withContext(Dispatchers.Main){after()}} finally {busy.value=false}
+        try {target.applyPlan(item);message.value="План применён";withContext(Dispatchers.Main){after()}} finally {busy.value=false}
+        }
     }
     fun saveReminderSettings(value: ReminderSettings,after: ()->Unit)=action {
         Reminders.saveSettings(app,value);reminderSettings.value=value;repository.value?.let {Reminders.reschedule(app,it)}
         withContext(Dispatchers.Main){after()}
     }
-    fun exportBackup(uri: Uri)=action {busy.value=true;try{Backups.export(repository.value!!,uri);message.value="Резервная копия сохранена"}finally{busy.value=false}}
+    fun exportBackup(uri: Uri) { val target=repository.value ?: return; action {busy.value=true;try{Backups.export(target,uri);message.value="Резервная копия сохранена"}finally{busy.value=false}} }
     fun inspectBackup(uri: Uri)=action {busy.value=true;try{backupPreview.value?.archive?.delete();backupPreview.value=null;backupPreview.value=Backups.inspect(app,uri)}finally{busy.value=false}}
     fun cancelBackup(){backupPreview.value?.archive?.delete();backupPreview.value=null}
-    fun restoreBackup()=action {busy.value=true;try{val preview=requireNotNull(backupPreview.value);val count=Backups.restore(repository.value!!,preview);cancelBackup();message.value="Восстановлено записей: $count"}finally{busy.value=false}}
-    fun acceptShare(draft: SharedDraft,asTask: Boolean,after: ()->Unit = {})=action {
+    fun restoreBackup() { val target=repository.value ?: return; val preview=backupPreview.value ?: return; action {busy.value=true;try{val count=Backups.restore(target,preview);cancelBackup();message.value="Восстановлено записей: $count"}finally{busy.value=false}} }
+    fun acceptShare(draft: SharedDraft,asTask: Boolean,after: ()->Unit = {},requireMatchingOwner: Boolean = false) {
+        val target=repository.value ?: return
+        val targetSession=session.value ?: return
+        val targetUrl=app.preferences.url().trimEnd('/')
+        if(requireMatchingOwner && (draft.ownerUserId!=targetSession.userId || draft.ownerServerUrl?.trimEnd('/')!=targetUrl)) return
+        action {
         busy.value=true
         try {
-            val repo=repository.value ?: error("Сначала войди в аккаунт")
+            val repo=target
             if(repo.dao.item(draft.id)==null) {
-                val content = draft.task ?: draft.habit ?: if(asTask) TaskContent(draft.title.trim(),description=draft.text,zoneId=ZoneId.systemDefault().id) else draft.note ?: NoteContent(draft.title.trim(),draft.text)
+                val content = when {
+                    draft.task != null -> draft.task.copy(title=draft.title.trim(),description=draft.text)
+                    draft.habit != null -> draft.habit.copy(title=draft.title.trim(),description=draft.text)
+                    asTask -> TaskContent(draft.title.trim(),description=draft.text,zoneId=ZoneId.systemDefault().id)
+                    draft.note != null -> draft.note.copy(title=draft.title.trim(),text=draft.text)
+                    else -> NoteContent(draft.title.trim(),draft.text)
+                }
                 repo.save(content,draft.id)
             }
             // Keep attachment retries independent from note creation: a failed copy must not
@@ -220,17 +292,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             message.value=when { draft.task!=null || asTask -> "Задача добавлена"; draft.habit!=null -> "Привычка добавлена"; else -> "Заметка добавлена" }
             withContext(Dispatchers.Main) { after() }
         } finally {busy.value=false}
+        }
     }
-    fun open(file: LocalFile,onFile: (java.io.File)->Unit) = action {
-        val local=repository.value!!.cachedFile(file)
+    fun open(file: LocalFile,onFile: (java.io.File)->Unit) { val target=repository.value ?: return; action {
+        val local=target.cachedFile(file)
         withContext(Dispatchers.Main) { onFile(local) }
-    }
+    } }
     fun logout() = action {
         cancelSocialLogin()
+        backupPreview.value?.archive?.delete(); backupPreview.value=null
         val token=session.value?.token
         if(token!=null) runCatching { Api(app.preferences.url()) { token }.request("/api/v1/logout","POST") }
         app.preferences.clear(); Reminders.clear(app); WorkManager.getInstance(app).cancelUniqueWork("account-sync")
-        session.value=null; repository.value=null
+        session.value=null; repository.value=null; reauthenticationRequired.value=false
+        pendingMcpActions.value=emptyList()
         TrackerWidget.updateAll(app)
     }
     fun changePassword(currentPassword: String,newPassword: String,after: ()->Unit) = action {
@@ -254,6 +329,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 WireJson.encodeToString(AccountDeletionRequest("DELETE")).toByteArray()
             )
             cancelSocialLogin()
+            backupPreview.value?.archive?.delete(); backupPreview.value=null
             WorkManager.getInstance(app).cancelAllWork()
             val localData=app.detachLocalAccountData()
             withContext(Dispatchers.Main) {

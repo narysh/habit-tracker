@@ -44,7 +44,7 @@ private fun ApplicationCall.rateLimitHost(settings: Settings): String {
 }
 fun main() {
     val settings = Settings.environment()
-    val store = Store(settings.jdbcUrl,settings.dbUser,settings.dbPassword)
+    val store = Store(settings.jdbcUrl,settings.dbUser,settings.dbPassword,settings.attachmentQuotaBytes)
     embeddedServer(Netty,host="0.0.0.0",port=settings.port) { backendModule(settings,store) }.start(wait=true)
 }
 fun Application.backendModule(settings: Settings, store: Store,social: SocialLogin = SocialLogin(store,stateEncryptionKey=settings.socialStateEncryptionKey), loginThrottle: LoginThrottle = LoginThrottle(store = store)) {
@@ -97,7 +97,7 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
                 val identity = withContext(Dispatchers.IO) {
                     when {
                         settings.publicPlugin && path == "/mcp" -> store.authenticatePlugin(token, settings.clientId, settings.resource)
-                        else -> store.authenticate(token, appSessionOnly = settings.publicPlugin || path in setOf("/api/v1/account/delete", "/api/v1/account/password"))
+                        else -> store.authenticate(token, appSessionOnly = settings.publicPlugin || path in setOf("/api/v1/account/delete", "/api/v1/account/password") || path.startsWith("/api/v1/mcp/pending-actions"))
                     }
                 }
                 if(identity == null) {
@@ -210,6 +210,17 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
                 val mutation = call.receive<Mutation>()
                 call.respond(withContext(Dispatchers.IO) { store.mutate(call.attributes[identityKey].userId,mutation) })
             }
+            get("/mcp/pending-actions") {
+                call.respond(withContext(Dispatchers.IO) { store.pendingMcpActions(call.attributes[identityKey].userId) })
+            }
+            post("/mcp/pending-actions/{id}/approve") {
+                val id=call.parameters["id"].orEmpty();UUID.fromString(id)
+                call.respond(withContext(Dispatchers.IO) { store.approveMcpAction(call.attributes[identityKey].userId,id) })
+            }
+            post("/mcp/pending-actions/{id}/reject") {
+                val id=call.parameters["id"].orEmpty();UUID.fromString(id)
+                call.respond(withContext(Dispatchers.IO) { store.rejectMcpAction(call.attributes[identityKey].userId,id) })
+            }
             post("/week-plans/{id}/apply") {
                 val request=call.receive<ApplyPlanRequest>()
                 call.respond(withContext(Dispatchers.IO) {store.applyWeekPlan(call.attributes[identityKey].userId,call.parameters["id"].orEmpty(),request.expectedVersion)})
@@ -238,9 +249,9 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
                     try {
                         val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
                         val savedKey = store.saveAttachment(userId,Attachment(id,noteId,name,mime,bytes.size.toLong()),key,hash)
-                        if(savedKey != key && !attachmentStorage.delete(key)) runCatching { store.queueAttachmentCleanup(key) }
+                        if(savedKey != key && !attachmentStorage.delete(key)) runCatching { store.queueAttachmentCleanup(userId,key,bytes.size.toLong()) }
                     } catch(e: Throwable) {
-                        if (!attachmentStorage.delete(key)) runCatching { store.queueAttachmentCleanup(key) }
+                        if (!attachmentStorage.delete(key)) runCatching { store.queueAttachmentCleanup(userId,key,bytes.size.toLong()) }
                         throw e
                     }
                 }

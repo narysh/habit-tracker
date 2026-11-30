@@ -176,12 +176,19 @@ private val shortDate=DateTimeFormatter.ofPattern("d MMM",Locale.forLanguageTag(
         if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
     }
 }
-@Composable fun ShareDraftDialog(draft: SharedDraft,busy: Boolean,accept: (SharedDraft,Boolean)->Unit,cancel: ()->Unit) {
+@Composable fun ShareDraftDialog(draft: SharedDraft,busy: Boolean,ownerWarning: String? = null,accept: (SharedDraft,Boolean)->Unit,cancel: ()->Unit) {
     var title by remember(draft.id){mutableStateOf(draft.title)};var text by remember(draft.id){mutableStateOf(draft.text)}
     FeatureDialog("Сохранить из другого приложения",cancel){
+        ownerWarning?.let { Text(it,color=MaterialTheme.colorScheme.error) }
         OutlinedTextField(title,{title=it},label={Text("Название")},modifier=Modifier.fillMaxWidth());OutlinedTextField(text,{text=it},label={Text("Текст или ссылка")},minLines=3,modifier=Modifier.fillMaxWidth());draft.files.forEach {Text("📎 ${it.name}")}
-        Button(onClick={accept(draft.copy(title=title,text=text),false)},enabled=!busy && title.isNotBlank()){Text("Создать заметку")}
-        if(draft.files.isEmpty())OutlinedButton(onClick={accept(draft.copy(title=title,text=text),true)},enabled=!busy && title.isNotBlank()){Text("Создать задачу")}
+        when {
+            draft.task != null -> Button(onClick={accept(draft.copy(title=title,text=text),true)},enabled=!busy && title.isNotBlank()){Text("Создать задачу")}
+            draft.habit != null -> Button(onClick={accept(draft.copy(title=title,text=text),false)},enabled=!busy && title.isNotBlank()){Text("Создать привычку")}
+            else -> {
+                Button(onClick={accept(draft.copy(title=title,text=text),false)},enabled=!busy && title.isNotBlank()){Text("Создать заметку")}
+                if(draft.files.isEmpty()) OutlinedButton(onClick={accept(draft.copy(title=title,text=text),true)},enabled=!busy && title.isNotBlank()){Text("Создать задачу")}
+            }
+        }
         if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
     }
 }

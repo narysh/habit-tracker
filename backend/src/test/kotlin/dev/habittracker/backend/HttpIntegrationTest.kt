@@ -19,7 +19,7 @@ class HttpIntegrationTest {
     private lateinit var store: Store
     private lateinit var settings: Settings
     @BeforeAll fun start() {
-        pg=EmbeddedPostgres.builder().setPort(0).start()
+        pg=testPostgresBuilder().setPort(0).start()
         store=Store(pg.getJdbcUrl("postgres","postgres"),"postgres","")
         settings=Settings(dbPassword="test-only",clientSecret="s".repeat(40),files=Files.createTempDirectory("http-files"))
     }
@@ -549,6 +549,7 @@ class HttpIntegrationTest {
         assertEquals(setOf("get_tasks", "get_notes", "get_habits", "get_habit_history", "get_projects", "search_records", "get_week_review", "get_attachment"),
             readTools.map { it.jsonObject.getValue("name").jsonPrimitive.content }.toSet())
         assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/items") { bearerAuth(allowed.accessToken) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/mcp/pending-actions") { bearerAuth(allowed.accessToken) }.status)
         val create = rpc(allowed.accessToken, """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_task","arguments":{"operation_id":"${UUID.randomUUID()}","title":"С телефона"}}}""")
         assertEquals(HttpStatusCode.OK, create.status, create.bodyAsText())
         assertFalse(WireJson.parseToJsonElement(create.bodyAsText()).jsonObject.getValue("result").jsonObject.getValue("isError").jsonPrimitive.boolean)
@@ -583,9 +584,31 @@ class HttpIntegrationTest {
             put("operation_id", UUID.randomUUID().toString())
             put("content", WireJson.encodeToJsonElement<Content>(updatedNoteContent))
         })
-        assertFalse(update.getValue("isError").jsonPrimitive.boolean)
+        assertFalse(update.getValue("isError").jsonPrimitive.boolean,update.toString())
         assertTrue(callTool(readOnly.accessToken, 13, "get_notes", buildJsonObject {}).getValue("isError").jsonPrimitive.boolean.not())
         assertEquals("Заметка с телефона — обновлена", (checkNotNull(store.get(owner.userId, noteBeforeUpdate.id)).content as NoteContent).title)
+        val beforeReplacement=checkNotNull(store.get(owner.userId,noteBeforeUpdate.id))
+        val replacementContent=(beforeReplacement.content as NoteContent).copy(text="Новая заметка вместо прежнего текста")
+        val replacement=callTool(allowed.accessToken,16,"update_item",buildJsonObject {
+            put("id",beforeReplacement.id);put("expected_version",beforeReplacement.version);put("operation_id",UUID.randomUUID().toString())
+            put("content",WireJson.encodeToJsonElement<Content>(replacementContent))
+        })
+        assertFalse(replacement.getValue("isError").jsonPrimitive.boolean)
+        val pendingUpdate=WireJson.decodeFromString<PendingMcpAction>(replacement.getValue("content").jsonArray.first().jsonObject.getValue("text").jsonPrimitive.content)
+        assertEquals("UPDATE",pendingUpdate.action)
+        assertEquals("Строка 1\nСтрока 2",(checkNotNull(store.get(owner.userId,noteBeforeUpdate.id)).content as NoteContent).text)
+        assertEquals(HttpStatusCode.Unauthorized,client.post("/api/v1/mcp/pending-actions/${pendingUpdate.id}/approve") { bearerAuth(allowed.accessToken) }.status)
+        assertEquals(HttpStatusCode.OK,client.post("/api/v1/mcp/pending-actions/${pendingUpdate.id}/reject") { bearerAuth(owner.token) }.status)
+        assertEquals("Строка 1\nСтрока 2",(checkNotNull(store.get(owner.userId,noteBeforeUpdate.id)).content as NoteContent).text)
+        val beforeApprovedReplacement=checkNotNull(store.get(owner.userId,noteBeforeUpdate.id))
+        val approvedContent=(beforeApprovedReplacement.content as NoteContent).copy(text="Подтверждённая замена")
+        val approvedUpdate=callTool(allowed.accessToken,17,"update_item",buildJsonObject {
+            put("id",beforeApprovedReplacement.id);put("expected_version",beforeApprovedReplacement.version);put("operation_id",UUID.randomUUID().toString())
+            put("content",WireJson.encodeToJsonElement<Content>(approvedContent))
+        })
+        val approvedRequest=WireJson.decodeFromString<PendingMcpAction>(approvedUpdate.getValue("content").jsonArray.first().jsonObject.getValue("text").jsonPrimitive.content)
+        assertEquals(HttpStatusCode.OK,client.post("/api/v1/mcp/pending-actions/${approvedRequest.id}/approve") { bearerAuth(owner.token) }.status)
+        assertEquals("Подтверждённая замена",(checkNotNull(store.get(owner.userId,noteBeforeUpdate.id)).content as NoteContent).text)
         val habitCreate = callTool(allowed.accessToken, 4, "create_habit", buildJsonObject {
             put("operation_id", UUID.randomUUID().toString())
             put("title", "Бег")
@@ -623,6 +646,16 @@ class HttpIntegrationTest {
             put("operation_id", UUID.randomUUID().toString())
         })
         assertFalse(deleted.getValue("isError").jsonPrimitive.boolean)
+        val pending = WireJson.decodeFromString<PendingMcpAction>(deleted.getValue("content").jsonArray.first().jsonObject.getValue("text").jsonPrimitive.content)
+        assertEquals(task.id,pending.itemId)
+        assertEquals("С телефона",pending.title)
+        assertFalse(checkNotNull(store.get(owner.userId,task.id)).deleted)
+        val listedRequests=client.get("/api/v1/mcp/pending-actions") { bearerAuth(owner.token) }
+        assertEquals(HttpStatusCode.OK,listedRequests.status)
+        assertEquals(listOf(pending),WireJson.decodeFromString<List<PendingMcpAction>>(listedRequests.bodyAsText()))
+        assertEquals(HttpStatusCode.Unauthorized,client.post("/api/v1/mcp/pending-actions/${pending.id}/approve") { bearerAuth(allowed.accessToken) }.status)
+        assertEquals(HttpStatusCode.NotFound,client.post("/api/v1/mcp/pending-actions/${pending.id}/approve") { bearerAuth(other.token) }.status)
+        assertEquals(HttpStatusCode.OK,client.post("/api/v1/mcp/pending-actions/${pending.id}/approve") { bearerAuth(owner.token) }.status)
         assertTrue(checkNotNull(store.get(owner.userId, task.id)).deleted)
 
         val fileId = UUID.randomUUID().toString()
@@ -654,7 +687,7 @@ class HttpIntegrationTest {
         }
         val synced = sync(owner.token).changes
         assertTrue(synced.any { it.deleted && (it.content as? TaskContent)?.title == "С телефона" })
-        assertTrue(synced.any { (it.content as? NoteContent)?.title == "Заметка с телефона — обновлена" && (it.content as NoteContent).text == "Строка 1\nСтрока 2" })
+        assertTrue(synced.any { (it.content as? NoteContent)?.title == "Заметка с телефона — обновлена" && (it.content as NoteContent).text == "Подтверждённая замена" })
         assertTrue(synced.any { (it.content as? HabitContent)?.title == "Бег" })
         assertTrue(synced.any { it.content is HabitMarkContent })
         assertTrue(synced.any { (it.content as? NoteContent)?.title == "Вложение" })

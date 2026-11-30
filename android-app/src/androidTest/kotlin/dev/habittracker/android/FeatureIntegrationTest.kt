@@ -47,6 +47,33 @@ class FeatureIntegrationTest {
         inbox.remove(draft.id)
         files.deleteRecursively()
     }
+    @Test fun legacyAutoSaveDraftWaitsForAccountAndPreservesExplicitEdits()=runBlocking(Dispatchers.IO) {
+        app.preferences.clearAccount()
+        app.shareInbox.drafts.value.toList().forEach { app.shareInbox.remove(it.id) }
+        val link="$TASK_DRAFT_PAGE#kind=task&title=${UUID.randomUUID()}"
+        app.shareInbox.receiveDraftLink(link)
+        val draft=app.shareInbox.drafts.value.single()
+        assertTrue(draft.autoSave)
+        assertNull(draft.ownerUserId)
+
+        account()
+        val repo=app.repository()!!
+        val vmOwner=object: ViewModelStoreOwner { override val viewModelStore=ViewModelStore() }
+        val vm=ViewModelProvider(vmOwner,ViewModelProvider.AndroidViewModelFactory.getInstance(app)).get(AppViewModel::class.java)
+        try {
+            vm.acceptShare(draft,true,requireMatchingOwner=true)
+            assertNull("Unowned legacy draft must not be silently saved into a newly signed-in account",repo.dao.item(draft.id))
+            vm.acceptShare(draft.copy(title="Подтверждённое название",text="Проверенный текст"),true)
+            withTimeout(15000) { while(repo.dao.item(draft.id)==null) delay(25) }
+            val saved=WireJson.decodeFromString<Item>(repo.dao.item(draft.id)!!.localJson).content as TaskContent
+            assertEquals("Подтверждённое название",saved.title)
+            assertEquals("Проверенный текст",saved.description)
+        } finally {
+            app.shareInbox.remove(draft.id)
+            vmOwner.viewModelStore.clear()
+            app.preferences.clearAccount()
+        }
+    }
     @Test fun retryingSharedNoteFinishesAfterPartialAttachmentFailure()=runBlocking(Dispatchers.IO) {
         Assume.assumeTrue(Build.VERSION.SDK_INT>=29)
         account()
@@ -78,10 +105,12 @@ class FeatureIntegrationTest {
             val vm=ViewModelProvider(owner,ViewModelProvider.AndroidViewModelFactory.getInstance(app))
                 .get(AppViewModel::class.java)
             val repo=app.repository()!!
-            vm.acceptShare(draft,false)
+            vm.acceptShare(draft.copy(title="Правка названия",text="Исправленный текст"),false)
             withTimeout(15000) { while(vm.busy.value || vm.message.value==null) delay(50) }
             val partial=WireJson.decodeFromString<Item>(repo.dao.item(draft.id)!!.localJson).content as NoteContent
             assertEquals(1,partial.attachmentIds.size)
+            assertEquals("Правка названия",partial.title)
+            assertEquals("Исправленный текст",partial.text)
             assertEquals(draft.id,app.shareInbox.drafts.value.single().id)
             assertTrue("A failed attachment must not discard the inbox draft's retry source",firstCopy.exists())
             assertEquals("first attachment",firstCopy.readText())
@@ -103,8 +132,18 @@ class FeatureIntegrationTest {
         }
     }
     private fun account(grantNotificationPermission: Boolean = true): Session {
-        if (grantNotificationPermission && Build.VERSION.SDK_INT >= 33) InstrumentationRegistry.getInstrumentation().uiAutomation
-            .grantRuntimePermission(app.packageName,Manifest.permission.POST_NOTIFICATIONS)
+        if (grantNotificationPermission && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try {
+                InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(app.packageName,Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: SecurityException) {
+                // Physical non-root devices don't grant test permissions through UiAutomation.
+                // Keep unrelated integration flows usable; the permission-specific test clears
+                // this marker before exercising the real request UI.
+                app.getSharedPreferences("reminder-settings", Context.MODE_PRIVATE).edit()
+                    .putBoolean("notification-permission-prompt-shown", true).commit()
+            }
+        }
         val session=Api(TestServer.url).post<Credentials,Session>("/api/v1/auth/register",Credentials("${UUID.randomUUID()}@feature.android.test","test-password-123"))
         app.preferences.automatic(false);app.preferences.save(session,TestServer.url)
         assertEquals("The test session must survive encrypted preference storage",session.userId,app.preferences.current()?.userId)
@@ -264,6 +303,9 @@ class FeatureIntegrationTest {
             )
             assertTrue("Saved habit must be removed from the incoming drafts", app.shareInbox.drafts.value.isEmpty())
             compose.onNodeWithText(title).assertIsDisplayed()
+            scenario.recreate()
+            withTimeout(30000) { while (app.shareInbox.drafts.value.isNotEmpty()) delay(100) }
+            assertEquals(1, repo.dao.items().count { (WireJson.decodeFromString<Item>(it.localJson).content as? HabitContent)?.title == title })
         }
         ActivityScenario.launch<MainActivity>(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)).use {
             withTimeout(30000) { while (app.shareInbox.drafts.value.isNotEmpty()) delay(100) }

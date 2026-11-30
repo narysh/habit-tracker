@@ -17,12 +17,62 @@ class StoreTest {
     private lateinit var postgres: EmbeddedPostgres
     private lateinit var store: Store
     @BeforeAll fun start() {
-        postgres = EmbeddedPostgres.builder().setPort(0).start()
+        postgres = testPostgresBuilder().setPort(0).start()
         store = Store(postgres.getJdbcUrl("postgres","postgres"),"postgres","")
     }
     @AfterAll fun stop() { if(::store.isInitialized) store.close(); if(::postgres.isInitialized) postgres.close() }
     private fun account() = store.register(Credentials("${UUID.randomUUID()}@test.invalid","test-password-123"))
     private fun mutation(content: Content = TaskContent("Проверить"),id: String = UUID.randomUUID().toString(),version: Long = 0) = Mutation(UUID.randomUUID().toString(),id,version,content)
+    @Test fun `MCP delete request waits for app approval and checks current version`() {
+        val owner=account();val other=account()
+        val item=store.mutate(owner.userId,mutation(TaskContent("Сохранить до подтверждения"))).item!!
+        val operation=UUID.randomUUID().toString()
+        val request=store.requestMcpDelete(owner.userId,item.id,item.version,operation)
+        assertEquals("Сохранить до подтверждения",request.title)
+        assertFalse(checkNotNull(store.get(owner.userId,item.id)).deleted)
+        assertEquals(listOf(request),store.pendingMcpActions(owner.userId))
+        assertTrue(store.pendingMcpActions(other.userId).isEmpty())
+        assertEquals(request,store.requestMcpDelete(owner.userId,item.id,item.version,operation))
+        assertFailsWith<ApiFailure> { store.requestMcpDelete(owner.userId,item.id,item.version+1,UUID.randomUUID().toString()) }
+
+        val edited=store.mutate(owner.userId,mutation(TaskContent("Новая правка"),item.id,item.version)).item!!
+        assertTrue(store.pendingMcpActions(owner.userId).isEmpty())
+        assertFailsWith<ApiFailure> { store.approveMcpAction(owner.userId,request.id) }
+        assertFalse(checkNotNull(store.get(owner.userId,item.id)).deleted)
+        assertEquals("Новая правка",(checkNotNull(store.get(owner.userId,item.id)).content as TaskContent).title)
+        assertFailsWith<ApiFailure> { store.approveMcpAction(other.userId,request.id) }
+
+        val second=store.requestMcpDelete(owner.userId,item.id,edited.version,UUID.randomUUID().toString())
+        assertEquals(second.copy(status="REJECTED"),store.rejectMcpAction(owner.userId,second.id))
+        assertEquals(second.copy(status="REJECTED"),store.rejectMcpAction(owner.userId,second.id))
+        assertFalse(checkNotNull(store.get(owner.userId,item.id)).deleted)
+        val third=store.requestMcpDelete(owner.userId,item.id,edited.version,UUID.randomUUID().toString())
+        store.approveMcpAction(owner.userId,third.id)
+        assertTrue(checkNotNull(store.get(owner.userId,item.id)).deleted)
+        assertEquals(third.copy(status="APPROVED"),store.approveMcpAction(owner.userId,third.id))
+
+        val expiringItem=store.mutate(owner.userId,mutation(TaskContent("Не удалять по просроченному запросу"))).item!!
+        val expiring=store.requestMcpDelete(owner.userId,expiringItem.id,expiringItem.version,UUID.randomUUID().toString())
+        postgres.postgresDatabase.connection.use { c -> c.prepareStatement("UPDATE pending_mcp_deletes SET expires_at=now()-interval '1 second' WHERE id=?::uuid").use { p -> p.setString(1,expiring.id);assertEquals(1,p.executeUpdate()) } }
+        val expired=assertFailsWith<ApiFailure> { store.approveMcpAction(owner.userId,expiring.id) }
+        assertEquals(410,expired.status)
+        assertFalse(checkNotNull(store.get(owner.userId,expiringItem.id)).deleted)
+        assertTrue(store.pendingMcpActions(owner.userId).none { it.id==expiring.id })
+    }
+    @Test fun `failed upload cleanup remains queued if account was deleted`() {
+        val owner=account()
+        store.deleteAccount(owner.userId,owner.token)
+        val key=UUID.randomUUID().toString()
+        store.queueAttachmentCleanup(owner.userId,key,123L)
+        postgres.postgresDatabase.connection.use { c -> c.prepareStatement("SELECT user_id::text,size_bytes FROM account_file_purge WHERE storage_key=?").use { p ->
+            p.setString(1,key);p.executeQuery().use { r -> assertTrue(r.next());assertEquals(owner.userId,r.getString(1));assertEquals(123L,r.getLong(2)) }
+        } }
+        val storage=LocalFilesystemAttachmentStorage(Files.createTempDirectory("orphan-upload-cleanup-"))
+        try {
+            assertTrue(store.purgeDeletedAccountFiles(storage)>=1)
+            postgres.postgresDatabase.connection.use { c -> c.prepareStatement("SELECT 1 FROM account_file_purge WHERE storage_key=?").use { p -> p.setString(1,key);p.executeQuery().use { assertFalse(it.next()) } } }
+        } finally { storage.close() }
+    }
     @Test fun `rate limits survive backend restart and discard expired windows`() {
         repeat(3) { store.checkRateLimit("192.0.2.1", 3) }
         assertFailsWith<ApiFailure> { store.checkRateLimit("192.0.2.1", 3) }
@@ -87,7 +137,7 @@ class StoreTest {
             store.deleteAccount(owner.userId, owner.token)
             assertNull(store.attachment(owner.userId, retryAttachment.id))
             assertNotNull(store.attachment(other.userId, keptAttachment.id))
-            assertEquals(2, store.purgeDeletedAccountFiles(storage))
+            assertTrue(store.purgeDeletedAccountFiles(storage) >= 2)
             assertFalse(Files.exists(ready))
             assertTrue(Files.exists(retry))
             assertEquals(0, store.purgeDeletedAccountFiles(storage))
@@ -154,6 +204,89 @@ class StoreTest {
             Files.deleteIfExists(dir.resolve(deletedKey))
             Files.deleteIfExists(dir.resolve(keptKey))
             Files.deleteIfExists(dir)
+        }
+    }
+
+    @Test fun `attachment quota counts unlinked blobs until purge and is atomic per account`() {
+        val limited = Store(postgres.getJdbcUrl("postgres", "postgres"), "postgres", "", attachmentQuotaBytes = 4)
+        val storageDir=Files.createTempDirectory("habit-quota-purge-")
+        val storage=LocalFilesystemAttachmentStorage(storageDir)
+        var owner: Session? = null
+        var other: Session? = null
+        try {
+            val testOwner = limited.register(Credentials("${UUID.randomUUID()}@quota.test.invalid", "test-password-123"))
+            val testOther = limited.register(Credentials("${UUID.randomUUID()}@quota.test.invalid", "test-password-123"))
+            owner = testOwner
+            other = testOther
+            val firstId = UUID.randomUUID().toString()
+            val secondId = UUID.randomUUID().toString()
+            val thirdId = UUID.randomUUID().toString()
+            val content = NoteContent("Quota test", attachmentIds = listOf(firstId, secondId, thirdId))
+            val note = limited.mutate(testOwner.userId, mutation(content)).item!!
+            val first = Attachment(firstId, note.id, "first.txt", "text/plain", 3)
+            val second = Attachment(secondId, note.id, "second.txt", "text/plain", 3)
+            val third = Attachment(thirdId, note.id, "third.txt", "text/plain", 3)
+            val firstKey = UUID.randomUUID().toString()
+            assertEquals(firstKey, limited.saveAttachment(testOwner.userId, first, firstKey, "first-hash"))
+            assertEquals(firstKey, limited.saveAttachment(testOwner.userId, first, UUID.randomUUID().toString(), "first-hash"))
+            val updated = limited.mutate(testOwner.userId, mutation(content.copy(attachmentIds = listOf(secondId, thirdId)), note.id, note.version)).item!!
+            assertEquals(1,limited.queueUnlinkedAttachmentFiles())
+            val firstPurge=postgres.postgresDatabase.connection.use { connection ->
+                connection.prepareStatement("SELECT user_id::text,size_bytes FROM account_file_purge WHERE storage_key=?").use { statement ->
+                    statement.setString(1,firstKey)
+                    statement.executeQuery().use { rows -> check(rows.next()); rows.getString(1) to rows.getLong(2) }
+                }
+            }
+            assertEquals(testOwner.userId,firstPurge.first)
+            assertEquals(3,firstPurge.second)
+            assertFailsWith<ApiFailure> {
+                limited.saveAttachment(testOwner.userId,second,UUID.randomUUID().toString(),"must-wait-for-purge")
+            }.also { assertEquals(413,it.status) }
+            assertEquals(1,limited.purgeDeletedAccountFiles(storage))
+
+            val attempts = Executors.newFixedThreadPool(2)
+            val start = CountDownLatch(1)
+            try {
+                val uploads = listOf(second, third).mapIndexed { index, attachment ->
+                    attempts.submit<Boolean> {
+                        start.await()
+                        try {
+                            limited.saveAttachment(testOwner.userId, attachment, UUID.randomUUID().toString(), "hash-$index")
+                            true
+                        } catch (failure: ApiFailure) {
+                            assertEquals(413, failure.status)
+                            false
+                        }
+                    }
+                }
+                start.countDown()
+                val results = uploads.map { it.get(10, TimeUnit.SECONDS) }
+                assertEquals(1, results.count { it })
+                assertEquals(1, results.count { !it })
+                val failed = if (results[0]) third else second
+                limited.mutate(testOwner.userId, mutation(content.copy(attachmentIds = listOf(failed.id)), note.id, updated.version))
+                assertEquals(1,limited.queueUnlinkedAttachmentFiles())
+                assertFailsWith<ApiFailure> {
+                    limited.saveAttachment(testOwner.userId,failed,UUID.randomUUID().toString(),"must-not-bypass-purge")
+                }.also { assertEquals(413,it.status) }
+                assertEquals(1,limited.purgeDeletedAccountFiles(storage))
+                val key = UUID.randomUUID().toString()
+                assertEquals(key, limited.saveAttachment(testOwner.userId, failed, key, "retried-after-release"))
+                assertEquals(1, limited.attachments(testOwner.userId, note.id).size)
+                assertEquals(failed.id, limited.attachments(testOwner.userId, note.id).single().id)
+            } finally {
+                attempts.shutdownNow()
+            }
+
+            val otherNote = limited.mutate(testOther.userId, mutation(NoteContent("Other account", attachmentIds = listOf(UUID.randomUUID().toString())))).item!!
+            val otherId = (otherNote.content as NoteContent).attachmentIds.single()
+            val otherAttachment = Attachment(otherId, otherNote.id, "other.txt", "text/plain", 4)
+            assertEquals("other-account-key", limited.saveAttachment(testOther.userId, otherAttachment, "other-account-key", "other-hash"))
+        } finally {
+            owner?.let { runCatching { limited.deleteAccount(it.userId, it.token) } }
+            other?.let { runCatching { limited.deleteAccount(it.userId, it.token) } }
+            storageDir.toFile().deleteRecursively()
+            limited.close()
         }
     }
     @Test fun `a concurrent OAuth refresh cannot leave valid credentials after account deletion`() {

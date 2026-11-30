@@ -7,9 +7,11 @@ import java.sql.Connection
 internal data class AccountDeletionRequest(val confirmation: String)
 
 /** Move unreferenced attachment blobs to the durable purge queue while holding each account lock. */
+internal data class AttachmentPurgeCandidate(val userId: String,val storageKey: String,val size: Long)
+
 internal fun queueUnlinkedAttachmentFiles(c: Connection): Int {
     val candidates = c.prepareStatement(
-        """SELECT a.user_id::text,a.storage_key
+        """SELECT a.user_id::text,a.storage_key,a.size
            FROM attachments a
            JOIN items i ON i.user_id=a.user_id AND i.id=a.note_id
            JOIN users u ON u.id=a.user_id
@@ -19,12 +21,14 @@ internal fun queueUnlinkedAttachmentFiles(c: Connection): Int {
            FOR UPDATE OF u,a SKIP LOCKED"""
     ).use { statement ->
         statement.executeQuery().use { rows -> buildList {
-            while (rows.next()) add(rows.getString(1) to rows.getString(2))
+           while (rows.next()) add(AttachmentPurgeCandidate(rows.getString(1),rows.getString(2),rows.getLong(3)))
         } }
     }
-    for ((userId,key) in candidates) {
-        c.prepareStatement("INSERT INTO account_file_purge(storage_key) VALUES (?) ON CONFLICT DO NOTHING").use {
-            it.setString(1,key)
+    for ((userId,key,size) in candidates) {
+        c.prepareStatement("INSERT INTO account_file_purge(user_id,storage_key,size_bytes) VALUES (?::uuid,?,?) ON CONFLICT DO NOTHING").use {
+            it.setString(1,userId)
+            it.setString(2,key)
+            it.setLong(3,size)
             it.executeUpdate()
         }
         c.prepareStatement("DELETE FROM attachments WHERE user_id=?::uuid AND storage_key=?").use {
@@ -53,8 +57,8 @@ internal fun deleteAccountRows(c: Connection, userId: String, appTokenHash: Stri
     if (!recent) throw ApiFailure(403, "Чтобы удалить аккаунт, войди снова и повтори запрос")
 
     c.prepareStatement(
-        """INSERT INTO account_file_purge (storage_key)
-           SELECT storage_key FROM attachments WHERE user_id=?::uuid
+        """INSERT INTO account_file_purge (user_id,storage_key,size_bytes)
+           SELECT user_id,storage_key,size FROM attachments WHERE user_id=?::uuid
            ON CONFLICT DO NOTHING"""
     ).use { statement ->
         statement.setString(1, userId)

@@ -10,7 +10,7 @@ import kotlin.test.*
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class FeatureStoreTest {
     private lateinit var pg:EmbeddedPostgres;private lateinit var store:Store
-    @BeforeAll fun start(){pg=EmbeddedPostgres.builder().setPort(0).start();store=Store(pg.getJdbcUrl("postgres","postgres"),"postgres","")}
+    @BeforeAll fun start(){pg=testPostgresBuilder().setPort(0).start();store=Store(pg.getJdbcUrl("postgres","postgres"),"postgres","")}
     @AfterAll fun stop(){store.close();pg.close()}
     private fun user()=store.register(Credentials("${UUID.randomUUID()}@feature.test","test-password-123"))
     private fun create(user: Session,content: Content): Item=store.mutate(user.userId,Mutation(UUID.randomUUID().toString(),UUID.randomUUID().toString(),0,content)).item!!

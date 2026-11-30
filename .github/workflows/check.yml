@@ -162,7 +162,7 @@ jobs:
           bash gradlew :android-app:connectedDebugAndroidTest \
             --no-daemon \
             '-Pandroid.testInstrumentationRunnerArguments.backend_url=http://10.0.2.2:18082' \
-            '-Pandroid.testInstrumentationRunnerArguments.class=dev.habittracker.android.IntegrationTest,dev.habittracker.android.FeatureIntegrationTest,dev.habittracker.android.AuthFlowTest'
+            '-Pandroid.testInstrumentationRunnerArguments.class=dev.habittracker.android.IntegrationTest,dev.habittracker.android.FeatureIntegrationTest,dev.habittracker.android.AuthFlowTest,dev.habittracker.android.OutboxRepairTest'
       - name: Upload Android integration test results
         if: always()
         uses: actions/upload-artifact@v4

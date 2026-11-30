@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Notes
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,6 +31,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -87,7 +90,10 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent){super.onNewIntent(intent);setIntent(intent);receive(intent)}
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); enableEdgeToEdge()
-        if(savedInstanceState==null)receive(intent)
+        // Deep links are idempotent by URL-derived draft ID, so re-process them after
+        // Activity recreation. Otherwise Android can restore the task without re-delivering
+        // the original ACTION_VIEW and the link is silently lost.
+        if(savedInstanceState==null || intent.action==Intent.ACTION_VIEW)receive(intent)
         setContent {
             val colors=if(isSystemInDarkTheme()) darkColorScheme(primary=Color(0xFF8ED5B0),primaryContainer=Color(0xFF155038),onPrimaryContainer=Color(0xFFB6F2D1),secondary=Color(0xFFB5CCBE),secondaryContainer=Color(0xFF354B3E),onSecondaryContainer=Color(0xFFD4E8D8),surfaceContainer=Color(0xFF1B2620),surfaceContainerHighest=Color(0xFF2D3A32)) else lightColorScheme(primary=Color(0xFF24694D),primaryContainer=Color(0xFFD5EDDE),onPrimaryContainer=Color(0xFF123D29),secondary=Color(0xFF546B5F),secondaryContainer=Color(0xFFE0ECE0),onSecondaryContainer=Color(0xFF284533),background=Color(0xFFF7F9F5),surface=Color(0xFFF7F9F5),surfaceContainer=Color(0xFFECF2EA),surfaceContainerHighest=Color(0xFFE5EEE5))
             MaterialTheme(colorScheme=colors) { TrackerApp() }
@@ -133,6 +139,7 @@ private fun Content.description(): String = when(this) {
     val message by vm.message.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val syncStatus by vm.syncStatus.collectAsStateWithLifecycle()
+    val reauthenticationRequired by vm.reauthenticationRequired.collectAsStateWithLifecycle()
     val snackbar=remember { SnackbarHostState() }
     LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it); vm.message.value=null } }
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -143,17 +150,23 @@ private fun Content.description(): String = when(this) {
     var socialSettings by remember { mutableStateOf(false) }
     var chatGptLink by remember(session?.userId) { mutableStateOf(false) }
     var mobileChatSetup by remember { mutableStateOf(false) }
-    var feature by remember { mutableStateOf<String?>(null) }
+    var feature by remember(session?.userId) { mutableStateOf<String?>(null) }
     var more by remember { mutableStateOf(false) }
-    var selectedPlan by remember { mutableStateOf<Item?>(null) }
-    var editor by rememberSaveable(stateSaver = editorDraftSaver) { mutableStateOf<Pair<String,Content>?>(null) }
-    var deleting by remember { mutableStateOf<Item?>(null) }
-    var history by remember { mutableStateOf<Item?>(null) }
+    var selectedPlan by remember(session?.userId) { mutableStateOf<Item?>(null) }
+    var editor by rememberSaveable(session?.userId,stateSaver = editorDraftSaver) { mutableStateOf<Pair<String,Content>?>(null) }
+    var deleting by remember(session?.userId) { mutableStateOf<Item?>(null) }
+    var postponedMcpAction by remember(session?.userId) { mutableStateOf<String?>(null) }
+    var rejectedToDiscard by remember(session?.userId) { mutableStateOf<PendingMutation?>(null) }
+    var history by remember(session?.userId) { mutableStateOf<Item?>(null) }
     var chooser by remember { mutableStateOf(false) }
     var notificationPermissionPrompt by rememberSaveable { mutableStateOf(false) }
+    var reauthenticationPrompt by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val now by produceState(Instant.now()) { while(true) { value=Instant.now(); kotlinx.coroutines.delay(30000) } }
     val deviceToday = now.atZone(ZoneId.systemDefault()).toLocalDate()
+    LaunchedEffect(reauthenticationRequired,session?.userId) {
+        if(reauthenticationRequired && session!=null) reauthenticationPrompt=true
+    }
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if(!granted) vm.message.value="Запись сохранена. Чтобы получать напоминания, включи уведомления в настройках приложения."
     }
@@ -168,12 +181,14 @@ private fun Content.description(): String = when(this) {
     val shortcut by vm.app.shortcut.collectAsStateWithLifecycle()
     val backupPreview by vm.backupPreview.collectAsStateWithLifecycle()
     val reminderOptions by vm.reminderSettings.collectAsStateWithLifecycle()
+    val pendingMcpActions by vm.pendingMcpActions.collectAsStateWithLifecycle()
     LaunchedEffect(shareError){shareError?.let {vm.message.value=it;vm.app.shareInbox.error.value=null}}
-    val autoSaveDraft = incoming.firstOrNull { it.autoSave }
-    LaunchedEffect(autoSaveDraft?.id, session?.userId) {
+    val currentServerUrl = vm.app.preferences.url().trimEnd('/')
+    val autoSaveDraft = incoming.firstOrNull { it.autoSave && it.ownerUserId == session?.userId && it.ownerServerUrl?.trimEnd('/') == currentServerUrl }
+    LaunchedEffect(autoSaveDraft?.id, session?.userId, currentServerUrl) {
         if (session != null && autoSaveDraft != null) {
             val asTask = autoSaveDraft.task != null
-            vm.acceptShare(autoSaveDraft, asTask) { tab = when { asTask -> 1; autoSaveDraft.habit != null -> 2; else -> 3 } }
+            vm.acceptShare(autoSaveDraft, asTask, after = { tab = when { asTask -> 1; autoSaveDraft.habit != null -> 2; else -> 3 } }, requireMatchingOwner = true)
         }
     }
     LaunchedEffect(shortcut,session?.userId){if(shortcut && session!=null){feature="quick";vm.app.shortcut.value=false}}
@@ -192,14 +207,14 @@ private fun Content.description(): String = when(this) {
     }
     Scaffold(
         snackbarHost={ SnackbarHost(snackbar) },
-        topBar={ if(session!=null) TopAppBar(title={ Column { Text(if(tab==0) "Сегодня" else listOf("Сегодня","Задачи","Привычки","Заметки")[tab],fontWeight=FontWeight.Bold); Text(deviceToday.format(DateTimeFormatter.ofPattern("d MMMM, EEEE",Locale.forLanguageTag("ru"))),style=MaterialTheme.typography.labelMedium) } },actions={ IconButton(onClick={vm.synchronize()},enabled=!busy) { Icon(Icons.Outlined.Sync,"Синхронизировать") }; IconButton(onClick={more=true}) { Icon(Icons.Outlined.MoreVert,"Возможности") }; DropdownMenu(more,{more=false}) { listOf("quick" to "Быстрый ввод","week" to "План недели","search" to "Поиск и фильтры","projects" to "Проекты и цели","stats" to "Статистика привычек","review" to "Разбор недели с AI","backup" to "Резервные копии","reminders" to "Напоминания").forEach { (id,label)->DropdownMenuItem(text={Text(label)},onClick={feature=id;more=false}) } }; IconButton(onClick={settings=true}) { Icon(Icons.Outlined.Settings,"Настройки") } }) },
+        topBar={ if(session!=null) TopAppBar(title={ Column { Text(if(tab==0) "Сегодня" else listOf("Сегодня","Задачи","Привычки","Заметки")[tab],fontWeight=FontWeight.Bold); Text(deviceToday.format(DateTimeFormatter.ofPattern("d MMMM, EEEE",Locale.forLanguageTag("ru"))),style=MaterialTheme.typography.labelMedium) } },actions={ IconButton(onClick={vm.synchronize()},enabled=!busy) { Icon(Icons.Outlined.Sync,"Синхронизировать") }; if(pendingMcpActions.isNotEmpty()) IconButton(onClick={postponedMcpAction=null}) { Icon(Icons.Outlined.Notifications,"Запросы AI: ${pendingMcpActions.size}") }; IconButton(onClick={more=true}) { Icon(Icons.Outlined.MoreVert,"Возможности") }; DropdownMenu(more,{more=false}) { listOf("quick" to "Быстрый ввод","week" to "План недели","search" to "Поиск и фильтры","projects" to "Проекты и цели","stats" to "Статистика привычек","review" to "Разбор недели с AI","backup" to "Резервные копии","reminders" to "Напоминания").forEach { (id,label)->DropdownMenuItem(text={Text(label)},onClick={feature=id;more=false}) } }; IconButton(onClick={settings=true}) { Icon(Icons.Outlined.Settings,"Настройки") } }) },
         bottomBar={ if(session!=null) NavigationBar { listOf("Сегодня","Задачи","Привычки","Заметки").forEachIndexed { index,label ->
-            NavigationBarItem(selected=tab==index,onClick={tab=index},icon={ Icon(listOf(Icons.Outlined.Today,Icons.Outlined.Checklist,Icons.Outlined.Loop,Icons.Outlined.Notes)[index],label) },label={Text(label)})
+            NavigationBarItem(selected=tab==index,onClick={tab=index},icon={ Icon(listOf(Icons.Outlined.Today,Icons.Outlined.Checklist,Icons.Outlined.Loop,Icons.AutoMirrored.Outlined.Notes)[index],label) },label={Text(label)})
         } } },
         floatingActionButton={ if(session!=null) FloatingActionButton(onClick={if(tab==0) chooser=true else newItem(tab)}) { Icon(Icons.Outlined.Add,"Добавить") } },
     ) { padding ->
         if(session==null) LoginScreen(vm,Modifier.padding(padding)) else LazyColumn(Modifier.fillMaxSize().padding(padding),contentPadding=PaddingValues(start=20.dp,end=20.dp,top=12.dp,bottom=90.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
-            item { Text(syncStatus + if(pendingCount>0) " · ждут отправки: $pendingCount" else "",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant) }
+            item { Text(syncStatus + if(pendingCount>0) " · в очереди: $pendingCount" else "",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant) }
             if(busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             if(conflicts.isNotEmpty()) item {
                 Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.errorContainer)) { Column(Modifier.padding(16.dp)) {
@@ -208,7 +223,23 @@ private fun Content.description(): String = when(this) {
                 } }
             }
             items(conflicts,key={"conflict-${it.itemId}"}) { conflict -> ConflictCard(conflict) { vm.resolve(conflict,it) } }
-            if(errors.isNotEmpty()) item { Text("Не отправлено: ${errors.size}. ${errors.first().error}",color=MaterialTheme.colorScheme.error) }
+            if(errors.isNotEmpty()) {
+                item { SectionTitle("Нужно исправить · ${errors.size}") }
+                items(errors,key={"rejected-${it.itemId}"}) { failed ->
+                    val item=records.firstOrNull { it.id==failed.itemId }
+                    val operation=remember(failed.operationJson) { runCatching { WireJson.decodeFromString<Mutation>(failed.operationJson) }.getOrNull() }
+                    RejectedMutationCard(
+                        title=item?.content?.title ?: operation?.content?.title ?: "Запись",
+                        reason=failed.error ?: "Операция отклонена",
+                        canEdit=item!=null && item.content !is HabitMarkContent,
+                        discardLabel=if(operation?.baseVersion?.let { it>0 }==true) "Отменить правку" else "Удалить локально",
+                        onEdit={item?.let { openRecord(it) }},
+                        onResolve={vm.resolveRejected(failed.itemId)},
+                        onRetry={vm.retryRejected(failed.itemId)},
+                        onDiscard={rejectedToDiscard=failed},
+                    )
+                }
+            }
             if(tab==0) {
                 item { Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.primaryContainer)) {
                     Column(Modifier.fillMaxWidth().padding(22.dp)) { Text("Твой день — в твоём ритме",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold); Spacer(Modifier.height(8.dp)); Text("${countLabel(tasks.count { !(it.content as TaskContent).completed },"задача","задачи","задач")} в работе · ${countLabel(habits.size,"привычка","привычки","привычек")}") }
@@ -262,14 +293,68 @@ private fun Content.description(): String = when(this) {
         "backup"->BackupDialog(backupPreview,busy,{feature=null},{exportPicker.launch("habit-tracker-${LocalDate.now()}.zip")},{importPicker.launch(arrayOf("application/zip","application/octet-stream","application/x-zip-compressed"))},{vm.restoreBackup()},{vm.cancelBackup()})
     }
     selectedPlan?.let {snapshot->val current=records.firstOrNull {it.id==snapshot.id} ?: snapshot;PlanDialog(current,records,busy,{selectedPlan=null}){vm.applyPlan(current){selectedPlan=null}}}
-    if (session != null && editor == null && selectedPlan == null && feature == null && !settings && !connection && !chatGptLink && !socialSettings) incoming.firstOrNull()?.takeUnless { it.autoSave }?.let { draft ->
-        val content = draft.task ?: draft.habit ?: draft.note
-        if (content == null) ShareDraftDialog(draft, busy, { value, asTask -> vm.acceptShare(value, asTask) }, { vm.app.shareInbox.remove(draft.id) })
-        else Editor(draft.id, content, files, vm, { vm.app.shareInbox.remove(draft.id) }, { openRecord(it) }, draft.reviewWarning, {offerNotificationPermission()})
+    if (session != null && editor == null && selectedPlan == null && feature == null && !settings && !connection && !chatGptLink && !socialSettings) incoming.firstOrNull { it.id != autoSaveDraft?.id }?.let { draft ->
+        val ownerMatches = draft.ownerUserId == session?.userId && draft.ownerServerUrl?.trimEnd('/') == currentServerUrl
+        val warning = when {
+            draft.ownerUserId == null -> "Этот черновик создан до входа в аккаунт. Проверь, куда его сохранить."
+            !ownerMatches -> "Черновик создан в другом аккаунте или на другом сервере. Подтверди импорт, чтобы сохранить его здесь."
+            else -> null
+        }
+        ShareDraftDialog(draft, busy, warning, { value, asTask -> vm.acceptShare(value, asTask) }, { vm.app.shareInbox.remove(draft.id) })
     }
     if(chooser) AlertDialog(onDismissRequest={chooser=false},title={Text("Добавить")},text={Column { listOf("Задачу","Привычку","Заметку").forEachIndexed { index,label -> TextButton(onClick={chooser=false;newItem(index+1)}) { Text(label) } } }},confirmButton={TextButton(onClick={chooser=false}) {Text("Закрыть")}})
-    editor?.let { (id,content) -> Editor(id,content,files,vm,{editor=null},{openRecord(it)},onReminderSaved={offerNotificationPermission()}) }
-    deleting?.let { item -> AlertDialog(onDismissRequest={deleting=null},title={Text("Удалить «${item.content.title}»?")},text={Text("Удаление будет синхронизировано с аккаунтом.")},confirmButton={TextButton(onClick={vm.delete(item);deleting=null}) {Text("Удалить")}},dismissButton={TextButton(onClick={deleting=null}) {Text("Отмена")}}) }
+    if(reauthenticationPrompt && session!=null) AlertDialog(
+        onDismissRequest={reauthenticationPrompt=false},
+        title={Text("Нужно войти снова")},
+        text={Text("Срок входа истёк. Все записи и несинхронизированные изменения сохранены на телефоне. Войди в тот же аккаунт, чтобы продолжить синхронизацию.")},
+        confirmButton={TextButton(onClick={reauthenticationPrompt=false;vm.logout()}) {Text("Войти снова")}},
+        dismissButton={TextButton(onClick={reauthenticationPrompt=false}) {Text("Позже")}},
+    )
+    if(session!=null) editor?.let { (id,content) -> Editor(id,content,files,vm,{editor=null},{openRecord(it)},onReminderSaved={offerNotificationPermission()}) }
+    if(session!=null) deleting?.let { item -> AlertDialog(onDismissRequest={deleting=null},title={Text("Удалить «${item.content.title}»?")},text={Text("Удаление будет синхронизировано с аккаунтом.")},confirmButton={TextButton(onClick={vm.delete(item);deleting=null}) {Text("Удалить")}},dismissButton={TextButton(onClick={deleting=null}) {Text("Отмена")}}) }
+    if(session!=null) pendingMcpActions.firstOrNull { it.id!=postponedMcpAction }?.let { request ->
+        val deleting=request.action=="DELETE"
+        val kind=when(request.itemType) { "task"->"задачу";"note"->"заметку";"habit"->"привычку";"habit_mark"->"отметку привычки";"project"->"проект";else->"запись" }
+        fun contentPreview(content: Content?): String = when(content) {
+            is NoteContent -> content.text
+            is TaskContent -> content.description
+            is HabitContent -> content.description
+            is ProjectContent -> content.description
+            else -> ""
+        }.let { if(it.length>800) it.take(800)+"…" else it }
+        AlertDialog(
+            onDismissRequest={postponedMcpAction=request.id},
+            title={Text(if(deleting) "Запрос на удаление" else "Подтвердить изменение")},
+            text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                Text(if(deleting) "AI-клиент просит удалить $kind «${request.title}». Запись будет удалена только после подтверждения здесь." else "AI-клиент предлагает заменить или удалить существующий текст записи «${request.title}». Изменение будет применено только после подтверждения здесь.")
+                if(!deleting) {
+                    Text("Сейчас: ${request.originalContent?.title.orEmpty()}",fontWeight=FontWeight.SemiBold)
+                    val before=contentPreview(request.originalContent);if(before.isNotBlank())Text(before)
+                    Text("Предлагается: ${request.proposedContent?.title.orEmpty()}",fontWeight=FontWeight.SemiBold)
+                    val after=contentPreview(request.proposedContent);if(after.isNotBlank())Text(after)
+                    val oldFiles=(request.originalContent as? NoteContent)?.attachmentIds.orEmpty().size
+                    val newFiles=(request.proposedContent as? NoteContent)?.attachmentIds.orEmpty().size
+                    if(oldFiles!=newFiles)Text("Вложений: $oldFiles → $newFiles")
+                }
+                Text("Если запрос не твой, отклони его.")
+            }},
+            confirmButton={TextButton(enabled=!busy,onClick={vm.approveMcpAction(request);postponedMcpAction=request.id},colors=ButtonDefaults.textButtonColors(contentColor=if(deleting) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)){Text(if(deleting) "Удалить" else "Применить")}},
+            dismissButton={Row {TextButton(enabled=!busy,onClick={vm.rejectMcpAction(request);postponedMcpAction=request.id}){Text("Отклонить")};TextButton(onClick={postponedMcpAction=request.id}){Text("Позже")}}},
+        )
+    }
+    rejectedToDiscard?.let { failed ->
+        val item=records.firstOrNull { it.id==failed.itemId }
+        val baseVersion=runCatching { WireJson.decodeFromString<Mutation>(failed.operationJson).baseVersion }.getOrNull()
+        val hasServerVersion=baseVersion?.let { it>0 }==true
+        AlertDialog(
+            onDismissRequest={rejectedToDiscard=null},
+            title={Text(if(hasServerVersion) "Отменить локальные изменения?" else "Удалить отклонённую запись?")},
+            text={Text(if(hasServerVersion) "Отклонённые изменения будут удалены с телефона, а сохранённая версия сервера восстановится."
+                else "Запись и её вложения будут удалены с телефона. На сервере такой записи нет.")},
+            confirmButton={TextButton(onClick={vm.discardRejected(failed.itemId);rejectedToDiscard=null}) {Text(if(hasServerVersion) "Восстановить серверную" else "Удалить локально")}},
+            dismissButton={TextButton(onClick={rejectedToDiscard=null}) {Text("Отмена")}},
+        )
+    }
     history?.let { item -> HabitHistory(item,visible,now,{date,checked -> vm.mark(item,date,checked)},{history=null}) }
     if(socialSettings) SocialAccountDialog(vm) { socialSettings=false }
     if(changePasswordDialog) ChangePasswordDialog(vm,{changePasswordDialog=false})
@@ -390,7 +475,7 @@ private fun Content.description(): String = when(this) {
 @Composable private fun TaskCard(item: Item,complete: (Boolean)->Unit,edit: ()->Unit,delete: ()->Unit) {
     val task=item.content as TaskContent
     Card { Row(Modifier.fillMaxWidth().padding(10.dp),verticalAlignment=Alignment.CenterVertically) {
-        Checkbox(task.completed,complete)
+        Checkbox(task.completed,complete,modifier=Modifier.semantics { contentDescription=if(task.completed) "Задача выполнена: ${task.title}" else "Отметить задачу: ${task.title}" })
         Column(Modifier.weight(1f).clickable(onClick=edit).padding(6.dp)) { Text(task.title,fontWeight=FontWeight.Medium); if(task.dueDate!=null) Text("${localDate(task.dueDate)} ${task.dueTime.orEmpty()}",style=MaterialTheme.typography.labelMedium); if(task.description.isNotBlank()) Text(task.description,maxLines=2,style=MaterialTheme.typography.bodySmall) }
         IconButton(onClick=delete) { Icon(Icons.Outlined.Delete,"Удалить задачу") }
     } }
@@ -400,20 +485,54 @@ private fun Content.description(): String = when(this) {
     val today=habit.todayAt(now)
     val marks=items.mapNotNull { (it.content as? HabitMarkContent)?.takeIf { it.habitId==item.id && it.completed }?.date?.let(LocalDate::parse) }.toSet()
     Card { Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment=Alignment.CenterVertically) { Column(Modifier.weight(1f).clickable(onClick=edit)) { Text(habit.title,fontWeight=FontWeight.Bold); Text(if(habit.mode==HabitMode.WEEKLY_TARGET) "${habit.weekProgress(today,marks)} из ${habit.targetPerWeek} дней на неделе" else habit.weekdays.sorted().joinToString(" · ") { listOf("Пн","Вт","Ср","Чт","Пт","Сб","Вс")[it-1] },style=MaterialTheme.typography.bodySmall) }; Checkbox(today in marks,if(habit.isDue(today)) { checked -> mark(today,checked) } else null) }
+        Row(verticalAlignment=Alignment.CenterVertically) { Column(Modifier.weight(1f).clickable(onClick=edit)) { Text(habit.title,fontWeight=FontWeight.Bold); Text(if(habit.mode==HabitMode.WEEKLY_TARGET) "${habit.weekProgress(today,marks)} из ${habit.targetPerWeek} дней на неделе" else habit.weekdays.sorted().joinToString(" · ") { listOf("Пн","Вт","Ср","Чт","Пт","Сб","Вс")[it-1] },style=MaterialTheme.typography.bodySmall) }; Checkbox(today in marks,if(habit.isDue(today)) { checked -> mark(today,checked) } else null,modifier=Modifier.semantics { contentDescription=if(today in marks) "Привычка отмечена сегодня: ${habit.title}" else "Отметить привычку сегодня: ${habit.title}" }) }
         Row(verticalAlignment=Alignment.CenterVertically) { Text("Серия: ${habit.streak(today,marks)} ${if(habit.mode==HabitMode.WEEKLY_TARGET) "нед." else "вып."}",modifier=Modifier.weight(1f),style=MaterialTheme.typography.labelMedium); TextButton(onClick=history) {Text("История")}; IconButton(onClick=delete) {Icon(Icons.Outlined.Delete,"Удалить привычку")} }
     } }
 }
 @Composable private fun ConflictCard(conflict: Conflict,resolve: (Boolean)->Unit) {
     var open by remember { mutableStateOf(false) }
+    var confirmLocalOnlyRemoval by remember(conflict) { mutableStateOf(false) }
     val local=remember(conflict) { WireJson.decodeFromString<Item>(conflict.localJson) }
     OutlinedCard(onClick={open=true}) { Column(Modifier.fillMaxWidth().padding(16.dp)) { Text(local.content.title.ifBlank { "Отметка привычки" },fontWeight=FontWeight.Bold); Text("Разобрать конфликт",color=MaterialTheme.colorScheme.primary) } }
     if(open) {
         val remote=conflict.remoteJson?.let { WireJson.decodeFromString<Item>(it) }
         AlertDialog(onDismissRequest={open=false},title={Text("Какие изменения оставить?")},text={Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text("На телефоне",fontWeight=FontWeight.Bold); Text(if(local.deleted) "Удалено" else local.content.description())
-            HorizontalDivider(); Text("На сервере",fontWeight=FontWeight.Bold); Text(if(remote==null || remote.deleted) "Удалено" else remote.content.description())
-        }},confirmButton={TextButton(onClick={resolve(true);open=false}) {Text("Оставить телефон")}},dismissButton={TextButton(onClick={resolve(false);open=false}) {Text("Оставить сервер")}})
+            HorizontalDivider(); Text("На сервере",fontWeight=FontWeight.Bold); Text(if(remote==null) "Записи ещё нет" else if(remote.deleted) "Удалено" else remote.content.description())
+        }},confirmButton={TextButton(onClick={resolve(true);open=false}) {Text("Оставить телефон")}},dismissButton={TextButton(onClick={if(remote==null)confirmLocalOnlyRemoval=true else {resolve(false);open=false}}) {Text(if(remote==null) "Удалить локальную" else "Оставить сервер")}})
+        if(confirmLocalOnlyRemoval) AlertDialog(
+            onDismissRequest={confirmLocalOnlyRemoval=false},
+            title={Text("Удалить единственную версию?")},
+            text={Text("На сервере записи ещё нет. Локальная версия и её вложения будут удалены.")},
+            confirmButton={TextButton(onClick={resolve(false);confirmLocalOnlyRemoval=false;open=false}) {Text("Удалить локально")}},
+            dismissButton={TextButton(onClick={confirmLocalOnlyRemoval=false}) {Text("Отмена")}},
+        )
+    }
+}
+@Composable private fun RejectedMutationCard(
+    title: String,
+    reason: String,
+    canEdit: Boolean,
+    discardLabel: String,
+    onEdit: ()->Unit,
+    onResolve: ()->Unit,
+    onRetry: ()->Unit,
+    onDiscard: ()->Unit,
+) {
+    Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            Text(title.ifBlank { "Запись без названия" },fontWeight=FontWeight.Bold)
+            Text(reason,color=MaterialTheme.colorScheme.onErrorContainer)
+            Text("Изменения сохранены на телефоне. Автоматического повтора не будет.",style=MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                if(canEdit) TextButton(onClick=onEdit) { Text("Исправить") }
+                TextButton(onClick=onResolve) { Text("Разобрать версии") }
+            }
+            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick=onRetry) { Text("Повторить") }
+                TextButton(onClick=onDiscard) { Text(discardLabel) }
+            }
+        }
     }
 }
 @Composable private fun HabitHistory(item: Item,items: List<Item>,now: Instant,mark: (LocalDate,Boolean)->Unit,close: ()->Unit) {

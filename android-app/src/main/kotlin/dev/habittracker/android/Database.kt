@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
     @Query("SELECT * FROM items") suspend fun items(): List<LocalItem>
     @Query("SELECT * FROM items WHERE id=:id") suspend fun item(id: String): LocalItem?
     @Upsert suspend fun item(value: LocalItem)
+    @Query("DELETE FROM items WHERE id=:id") suspend fun removeItem(id: String)
     @Query("SELECT * FROM outbox WHERE error IS NULL") suspend fun pending(): List<PendingMutation>
     @Query("SELECT * FROM outbox") suspend fun allPending(): List<PendingMutation>
     @Query("SELECT * FROM outbox WHERE itemId=:id") suspend fun pending(id: String): PendingMutation?

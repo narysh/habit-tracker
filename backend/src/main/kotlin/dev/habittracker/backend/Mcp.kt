@@ -73,12 +73,14 @@ fun mainMcp(store: Store, identity: Identity, settings: Settings, attachmentStor
         listOf("operation_id","title","mode","starts_on","zone_id")) { args ->
         create(args,HabitContent(args.str("title"),args.optional("description") ?: "",HabitMode.valueOf(args.str("mode")),args["weekdays"]?.jsonArray?.map { it.jsonPrimitive.int }?.toSet() ?: emptySet(),args["target_per_week"]?.jsonPrimitive?.int ?: 3,args.str("starts_on"),args.str("zone_id"),args.optional("reminder_time")))
     }
-    add("update_item","Изменить одну задачу, заметку или привычку. Сначала прочитай запись и передай полное content со всеми сохранёнными полями, kind и только запрошенными изменениями. expected_version обязателен; при CONFLICT не перезаписывай данные автоматически. Для замены или удаления значительного текста запроси подтверждение.",
+    add("update_item","Изменить одну задачу, заметку или привычку. Сначала прочитай запись и передай полное content со всеми сохранёнными полями, kind и только запрошенными изменениями. expected_version обязателен; при CONFLICT не перезаписывай данные автоматически. Замена существующего текста заметки/описания или удаление вложений создаст запрос, который нужно подтвердить в Android.",
         mapOf("id" to "string","expected_version" to "integer","operation_id" to "string","content" to "object"),destructive=true) { args ->
         val current = store.get(identity.userId,args.uuid("id")) ?: throw ApiFailure(404,"Запись не найдена")
         require(!current.deleted)
         val content = WireJson.decodeFromJsonElement<Content>(args.getValue("content"))
-        WireJson.encodeToJsonElement(store.mutate(identity.userId,Mutation(args.uuid("operation_id"),current.id,args.long("expected_version"),content)))
+        val expected=args.long("expected_version");val operation=args.uuid("operation_id")
+        if(store.mcpUpdateNeedsApproval(current.content,content)) WireJson.encodeToJsonElement<PendingMcpAction>(store.requestMcpUpdate(identity.userId,current.id,expected,operation,content))
+        else WireJson.encodeToJsonElement<MutationResult>(store.mutate(identity.userId,Mutation(operation,current.id,expected,content)))
     }
     add("complete_task","Отметить задачу выполненной или вернуть в работу по просьбе пользователя. Сначала получи текущую версию.",mapOf("id" to "string","expected_version" to "integer","operation_id" to "string","completed" to "boolean")) { args ->
         val current = store.get(identity.userId,args.uuid("id")) ?: throw ApiFailure(404,"Задача не найдена")
@@ -91,9 +93,8 @@ fun mainMcp(store: Store, identity: Identity, settings: Settings, attachmentStor
         val date = LocalDate.parse(args.str("date")); val parent = args.uuid("habit_id")
         WireJson.encodeToJsonElement(store.mutate(identity.userId,Mutation(args.uuid("operation_id"),markId(parent,date),args.long("expected_version"),HabitMarkContent(parent,date.toString(),args.getValue("completed").jsonPrimitive.boolean))))
     }
-    add("delete_item","Удалить ОДНУ выбранную пользователем запись. Опасное действие: сначала явно спроси подтверждение и не вызывай инструмент при отмене. Сначала прочитай id/version; при конфликте запроси решение пользователя.",mapOf("id" to "string","expected_version" to "integer","operation_id" to "string"),destructive=true) { args ->
-        val current = store.get(identity.userId,args.uuid("id")) ?: throw ApiFailure(404,"Запись не найдена")
-        WireJson.encodeToJsonElement(store.mutate(identity.userId,Mutation(args.uuid("operation_id"),current.id,args.long("expected_version"),current.content,true)))
+    add("delete_item","Запросить удаление одной записи. Этот инструмент НЕ удаляет её: он создаёт запрос, который нужно подтвердить или отклонить в приложении Habit Tracker. Сначала прочитай id/version и получи явную просьбу пользователя удалить именно эту запись. При отмене ничего не вызывай.",mapOf("id" to "string","expected_version" to "integer","operation_id" to "string"),destructive=true) { args ->
+        WireJson.encodeToJsonElement(store.requestMcpDelete(identity.userId,args.uuid("id"),args.long("expected_version"),args.uuid("operation_id")))
     }
     if ("tracker:read" in identity.scopes && (!settings.publicPlugin || "get_attachment" in publicTools))
     server.addTool(name="get_attachment",description="Получить ОДНО выбранное вложение только по отдельному явному запросу пользователя. Не загружай все вложения автоматически. Возвращает метаданные и MCP image/resource; обработка формата зависит от клиента.",

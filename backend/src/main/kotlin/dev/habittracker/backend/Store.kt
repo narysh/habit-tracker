@@ -28,12 +28,20 @@ internal data class ClaimedSocialAttempt(
     val callbackClaim: String = "",
 )
 private data class SocialPollState(val challenge: String,val status: String,val resultUserId: String?,val message: String?)
-class Store(jdbcUrl: String, username: String, password: String) : AutoCloseable {
+class Store(
+    jdbcUrl: String,
+    username: String,
+    password: String,
+    private val attachmentQuotaBytes: Long = DEFAULT_ATTACHMENT_QUOTA_BYTES,
+) : AutoCloseable {
     val pool = HikariDataSource(HikariConfig().apply {
         this.jdbcUrl = jdbcUrl; this.username = username; this.password = password
         maximumPoolSize = 8; connectionTimeout = 10000
     })
-    init { Flyway.configure().dataSource(pool).load().migrate() }
+    init {
+        require(attachmentQuotaBytes > 0) { "Attachment quota must be positive" }
+        Flyway.configure().dataSource(pool).load().migrate()
+    }
     fun databaseAvailable(): Boolean = try {
         pool.connection.use { it.isValid(2) }
     } catch (_: java.sql.SQLException) {
@@ -538,10 +546,20 @@ class Store(jdbcUrl: String, username: String, password: String) : AutoCloseable
     }
     fun purgeDeletedAccountFiles(storage: AttachmentStorage): Int = tx { c -> purgeAccountFiles(c, storage) }
     fun queueUnlinkedAttachmentFiles(): Int = tx { c -> queueUnlinkedAttachmentFiles(c) }
-    fun queueAttachmentCleanup(storageKey: String) = tx { c ->
+    fun queueAttachmentCleanup(userId: String,storageKey: String,sizeBytes: Long) = tx { c ->
         require(UUID.fromString(storageKey).toString() == storageKey)
-        c.prepareStatement("INSERT INTO account_file_purge(storage_key) VALUES (?) ON CONFLICT DO NOTHING").use {
-            it.setString(1, storageKey)
+        UUID.fromString(userId)
+        require(sizeBytes >= 0)
+        // The user can be deleted between upload failure and cleanup scheduling. Keep the
+        // owner/bytes on the orphan queue even after account removal so purge and quota logic
+        // remain correct; lock the user row when it still exists to serialize quota checks.
+        c.prepareStatement("SELECT id FROM users WHERE id=?::uuid FOR UPDATE").use { p ->
+            p.setString(1,userId);p.executeQuery().use { it.next() /* Missing user is expected during account deletion. */ }
+        }
+        c.prepareStatement("INSERT INTO account_file_purge(user_id,storage_key,size_bytes) VALUES (?::uuid,?,?) ON CONFLICT DO NOTHING").use {
+            it.setString(1,userId)
+            it.setString(2,storageKey)
+            it.setLong(3,sizeBytes)
             it.executeUpdate()
         }
     }
@@ -579,6 +597,109 @@ class Store(jdbcUrl: String, username: String, password: String) : AutoCloseable
         it.setString(1,userId); it.setString(2,id); it.executeQuery().use { r -> if(r.next()) r.item() else null }
     }
     private fun ResultSet.item() = Item(getString("id"),getLong("version"),WireJson.decodeFromString<Content>(getString("body")),getBoolean("deleted"),getTimestamp("updated_at").toInstant().toString(),getLong("sequence"))
+    private data class PendingActionRow(val value: PendingMcpAction,val status: String,val operationId: String)
+    private fun ResultSet.pendingAction() = PendingActionRow(
+        PendingMcpAction(
+            getString("id"),getString("item_id"),getString("item_title"),getString("item_type"),getLong("expected_version"),
+            getTimestamp("created_at").toInstant().toString(),getTimestamp("expires_at").toInstant().toString(),getString("action_type"),
+            getString("original_content")?.let { WireJson.decodeFromString<Content>(it) },
+            getString("proposed_content")?.let { WireJson.decodeFromString<Content>(it) },getString("status"),
+        ),
+        getString("status"),getString("operation_id"),
+    )
+    private fun insertPendingMcpAction(c: Connection,userId: String,item: Item,expectedVersion: Long,operationId: String,action: String,proposedContent: Content?): PendingMcpAction {
+        val requestId=UUID.randomUUID().toString()
+        c.prepareStatement("""INSERT INTO pending_mcp_deletes(id,user_id,item_id,expected_version,operation_id,item_title,item_type,action_type,original_content,proposed_content,expires_at)
+            VALUES (?::uuid,?::uuid,?::uuid,?,?::uuid,?,?,?,?::jsonb,?::jsonb,now()+interval '24 hours')""").use { p ->
+            p.setString(1,requestId);p.setString(2,userId);p.setString(3,item.id);p.setLong(4,expectedVersion);p.setString(5,operationId)
+            p.setString(6,item.content.title);p.setString(7,item.content.typeName());p.setString(8,action)
+            p.setString(9,WireJson.encodeToString<Content>(item.content));p.setString(10,proposedContent?.let { WireJson.encodeToString<Content>(it) })
+            p.executeUpdate()
+        }
+        return c.prepareStatement("SELECT * FROM pending_mcp_deletes WHERE id=?::uuid").use { p -> p.setString(1,requestId);p.executeQuery().use { r -> check(r.next());r.pendingAction().value } }
+    }
+    fun requestMcpDelete(userId: String,itemId: String,expectedVersion: Long,operationId: String): PendingMcpAction = tx { c ->
+        UUID.fromString(itemId); UUID.fromString(operationId); require(expectedVersion > 0)
+        lockAccount(c,userId)
+        val replay=c.prepareStatement("SELECT * FROM pending_mcp_deletes WHERE user_id=?::uuid AND operation_id=?::uuid").use { p ->
+            p.setString(1,userId);p.setString(2,operationId);p.executeQuery().use { r -> if(r.next()) r.pendingAction() else null }
+        }
+        if(replay!=null) {
+            if(replay.value.itemId!=itemId || replay.value.expectedVersion!=expectedVersion || replay.value.action!="DELETE") throw ApiFailure(409,"operation_id уже использован для другого запроса")
+            if(replay.status=="PENDING") {
+                if(Instant.parse(replay.value.expiresAt).isBefore(Instant.now())) throw ApiFailure(410,"Срок подтверждения истёк; создай новый запрос")
+                val latest=find(c,userId,itemId)
+                if(latest==null || latest.deleted || latest.version!=expectedVersion) throw ApiFailure(409,"Запись изменилась после запроса; создай новый запрос")
+            }
+            return@tx replay.value
+        }
+        val item=find(c,userId,itemId) ?: throw ApiFailure(404,"Запись не найдена")
+        if(item.deleted) throw ApiFailure(409,"Запись уже удалена")
+        if(item.version!=expectedVersion) throw ApiFailure(409,"Запись изменилась. Обнови список и запроси удаление ещё раз.")
+        insertPendingMcpAction(c,userId,item,expectedVersion,operationId,"DELETE",null)
+    }
+    fun mcpUpdateNeedsApproval(previous: Content,proposed: Content): Boolean {
+        fun replacementRemovesExisting(old: String,new: String)=old.isNotBlank() && old!=new && !new.contains(old)
+        return when {
+            previous is NoteContent && proposed is NoteContent -> replacementRemovesExisting(previous.text,proposed.text) || (previous.attachmentIds-proposed.attachmentIds).isNotEmpty()
+            previous is TaskContent && proposed is TaskContent -> replacementRemovesExisting(previous.description,proposed.description)
+            previous is HabitContent && proposed is HabitContent -> replacementRemovesExisting(previous.description,proposed.description)
+            previous is ProjectContent && proposed is ProjectContent -> replacementRemovesExisting(previous.description,proposed.description)
+            else -> false
+        }
+    }
+    fun requestMcpUpdate(userId: String,itemId: String,expectedVersion: Long,operationId: String,proposedContent: Content): PendingMcpAction = tx { c ->
+        UUID.fromString(itemId);UUID.fromString(operationId);require(expectedVersion>0);proposedContent.validate();lockAccount(c,userId)
+        val replay=c.prepareStatement("SELECT * FROM pending_mcp_deletes WHERE user_id=?::uuid AND operation_id=?::uuid").use { p ->
+            p.setString(1,userId);p.setString(2,operationId);p.executeQuery().use { r -> if(r.next()) r.pendingAction() else null }
+        }
+        if(replay!=null) {
+            if(replay.value.itemId!=itemId || replay.value.expectedVersion!=expectedVersion || replay.value.action!="UPDATE" || replay.value.proposedContent!=proposedContent) throw ApiFailure(409,"operation_id уже использован для другого запроса")
+            if(replay.status=="PENDING") {
+                if(Instant.parse(replay.value.expiresAt).isBefore(Instant.now())) throw ApiFailure(410,"Срок подтверждения истёк; создай новый запрос")
+                val latest=find(c,userId,itemId)
+                if(latest==null || latest.deleted || latest.version!=expectedVersion) throw ApiFailure(409,"Запись изменилась после запроса; создай новый запрос")
+            }
+            return@tx replay.value
+        }
+        val item=find(c,userId,itemId) ?: throw ApiFailure(404,"Запись не найдена")
+        if(item.deleted) throw ApiFailure(409,"Запись уже удалена")
+        if(item.version!=expectedVersion) throw ApiFailure(409,"Запись изменилась. Обнови список и повтори изменение.")
+        require(item.content.typeName()==proposedContent.typeName()) { "Нельзя менять тип записи" }
+        require(mcpUpdateNeedsApproval(item.content,proposedContent)) { "Для этого изменения подтверждение не требуется" }
+        insertPendingMcpAction(c,userId,item,expectedVersion,operationId,"UPDATE",proposedContent)
+    }
+    fun pendingMcpActions(userId: String): List<PendingMcpAction> = pool.connection.use { c -> c.prepareStatement("SELECT p.* FROM pending_mcp_deletes p JOIN items i ON i.user_id=p.user_id AND i.id=p.item_id AND i.version=p.expected_version AND NOT i.deleted WHERE p.user_id=?::uuid AND p.status='PENDING' AND p.expires_at>now() ORDER BY p.created_at,p.id").use { p ->
+        p.setString(1,userId);p.executeQuery().use { r -> buildList { while(r.next()) add(r.pendingAction().value) } }
+    } }
+    fun approveMcpAction(userId: String,id: String): PendingMcpAction = tx { c ->
+        UUID.fromString(id);lockAccount(c,userId)
+        val row=c.prepareStatement("SELECT * FROM pending_mcp_deletes WHERE id=?::uuid AND user_id=?::uuid FOR UPDATE").use { p -> p.setString(1,id);p.setString(2,userId);p.executeQuery().use { r -> if(r.next()) r.pendingAction() else throw ApiFailure(404,"Запрос не найден") } }
+        if(row.status=="APPROVED") return@tx row.value
+        if(row.status!="PENDING") throw ApiFailure(409,"Запрос уже закрыт")
+        val alive=c.prepareStatement("SELECT expires_at>now() FROM pending_mcp_deletes WHERE id=?::uuid").use { p -> p.setString(1,id);p.executeQuery().use { r -> r.next() && r.getBoolean(1) } }
+        if(!alive) {
+            throw ApiFailure(410,"Срок подтверждения истёк")
+        }
+        val item=find(c,userId,row.value.itemId)
+        if(item==null || item.deleted || item.version!=row.value.expectedVersion) {
+            throw ApiFailure(409,"Запись изменилась после запроса. Действие не выполнено.")
+        }
+        val deleting=row.value.action=="DELETE"
+        val proposed=if(deleting) item.content else row.value.proposedContent ?: throw ApiFailure(409,"В запросе отсутствует новая версия")
+        val result=mutate(c,userId,Mutation(row.operationId,row.value.itemId,row.value.expectedVersion,proposed,deleting))
+        if(result.status!=MutationStatus.APPLIED || result.item?.deleted!=deleting) throw ApiFailure(409,"Изменение не выполнено из-за конфликта")
+        c.prepareStatement("UPDATE pending_mcp_deletes SET status='APPROVED' WHERE id=?::uuid").use { it.setString(1,id);it.executeUpdate() }
+        row.value.copy(status="APPROVED")
+    }
+    fun rejectMcpAction(userId: String,id: String): PendingMcpAction = tx { c ->
+        UUID.fromString(id);lockAccount(c,userId)
+        val row=c.prepareStatement("SELECT * FROM pending_mcp_deletes WHERE id=?::uuid AND user_id=?::uuid FOR UPDATE").use { p -> p.setString(1,id);p.setString(2,userId);p.executeQuery().use { r -> if(r.next()) r.pendingAction() else throw ApiFailure(404,"Запрос не найден") } }
+        if(row.status=="REJECTED") return@tx row.value
+        if(row.status!="PENDING") throw ApiFailure(409,"Запрос уже закрыт")
+        c.prepareStatement("UPDATE pending_mcp_deletes SET status='REJECTED' WHERE id=?::uuid").use { it.setString(1,id);it.executeUpdate() }
+        row.value.copy(status="REJECTED")
+    }
     fun mutate(userId: String, mutation: Mutation): MutationResult = tx { c -> mutate(c,userId,mutation) }
     private fun mutate(c: Connection,userId: String,mutation: Mutation,allowPlanApply: Boolean=false): MutationResult {
         UUID.fromString(mutation.operationId); UUID.fromString(mutation.itemId)
@@ -707,16 +828,31 @@ class Store(jdbcUrl: String, username: String, password: String) : AutoCloseable
     }
     fun saveAttachment(userId: String, attachment: Attachment, storageKey: String, hash: String) = tx { c ->
         lockAccount(c, userId)
+        require(attachment.size >= 0) { "Attachment size must not be negative" }
         val note = find(c,userId,attachment.noteId) ?: throw ApiFailure(404,"Заметка не найдена")
         val content = note.content as? NoteContent
         require(!note.deleted && content != null && attachment.id in content.attachmentIds)
+        val existing = attachmentRow(c,userId,attachment.id)
+        if (existing != null) {
+            require(existing.first == attachment && existing.third == hash) { "Нельзя заменять содержимое существующего вложения" }
+            return@tx existing.second
+        }
+        val usedBytes = c.prepareStatement("""SELECT
+            (SELECT COALESCE(SUM(size),0) FROM attachments WHERE user_id=?::uuid) +
+            (SELECT COALESCE(SUM(size_bytes),0) FROM account_file_purge WHERE user_id=?::uuid)""").use {
+            it.setString(1,userId)
+            it.setString(2,userId)
+            it.executeQuery().use { result -> check(result.next()); result.getLong(1) }
+        }
+        if (attachment.size > attachmentQuotaBytes - usedBytes) {
+            val quotaMegabytes = (attachmentQuotaBytes - 1) / (1024 * 1024) + 1
+            throw ApiFailure(413,"Достигнут лимит вложений аккаунта ($quotaMegabytes МБ). После удаления файла место освободится, когда сервер завершит его очистку.")
+        }
         c.prepareStatement("INSERT INTO attachments VALUES (?::uuid,?::uuid,?::uuid,?,?,?,?,?) ON CONFLICT(id) DO NOTHING").use {
             it.setString(1,attachment.id); it.setString(2,userId); it.setString(3,attachment.noteId); it.setString(4,attachment.name)
             it.setString(5,attachment.mediaType); it.setLong(6,attachment.size); it.setString(7,storageKey); it.setString(8,hash); it.executeUpdate()
         }
-        val actual = attachmentRow(c,userId,attachment.id) ?: throw ApiFailure(409,"Этот идентификатор файла уже занят")
-        require(actual.first == attachment && actual.third == hash) { "Нельзя заменять содержимое существующего вложения" }
-        actual.second
+        attachmentRow(c,userId,attachment.id)?.second ?: throw ApiFailure(409,"Этот идентификатор файла уже занят")
     }
     private fun attachmentRow(c: Connection,userId: String,id: String): Triple<Attachment,String,String>? = c.prepareStatement("SELECT * FROM attachments WHERE user_id=?::uuid AND id=?::uuid").use {
         it.setString(1,userId); it.setString(2,id); it.executeQuery().use { r -> if(r.next()) Triple(Attachment(id,r.getString("note_id"),r.getString("filename"),r.getString("media_type"),r.getLong("size")),r.getString("storage_key"),r.getString("sha256")) else null }

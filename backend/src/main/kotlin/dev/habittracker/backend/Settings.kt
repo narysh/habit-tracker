@@ -4,6 +4,9 @@ import java.net.URI
 import java.net.URLDecoder
 import java.nio.file.Path
 
+const val DEFAULT_ATTACHMENT_QUOTA_BYTES = 100L * 1024 * 1024
+private const val MAX_ATTACHMENT_QUOTA_BYTES = 100L * 1024 * 1024 * 1024
+
 data class Settings(
     val publicUrl: String = "http://127.0.0.1:8081",
     val jdbcUrl: String = "jdbc:postgresql://127.0.0.1:5432/habit_tracker",
@@ -20,6 +23,7 @@ data class Settings(
     val s3Storage: S3StorageConfig? = null,
     val hostedMode: Boolean = false,
     val maintenanceIntervalSeconds: Long = if (hostedMode) 3_600 else 30,
+    val attachmentQuotaBytes: Long = DEFAULT_ATTACHMENT_QUOTA_BYTES,
     val androidPublicUrl: String? = null,
     val connectionKeyMaterial: ConnectionKeyMaterial? = null,
 ) {
@@ -42,6 +46,9 @@ data class Settings(
         require(clientSecret.length >= 32 && dbPassword.isNotBlank())
         require(maintenanceIntervalSeconds in (if (hostedMode) 300L..86_400L else 10L..86_400L)) {
             "MAINTENANCE_INTERVAL_SECONDS must be at least 300 in hosted mode and no more than 86400"
+        }
+        require(attachmentQuotaBytes in (20L * 1024 * 1024)..MAX_ATTACHMENT_QUOTA_BYTES) {
+            "ATTACHMENT_QUOTA_BYTES must be between 20 MiB and 100 GiB"
         }
         if (publicPlugin) {
             require(uri.scheme == "https" && uri.host != null && redirects.isNotEmpty())
@@ -111,6 +118,9 @@ data class Settings(
                 maintenanceIntervalSeconds = env["MAINTENANCE_INTERVAL_SECONDS"]?.let {
                     it.toLongOrNull() ?: throw IllegalArgumentException("MAINTENANCE_INTERVAL_SECONDS must be an integer")
                 } ?: if (hostedMode) 3_600 else 30,
+                attachmentQuotaBytes = env["ATTACHMENT_QUOTA_BYTES"]?.let {
+                    it.toLongOrNull() ?: throw IllegalArgumentException("ATTACHMENT_QUOTA_BYTES must be an integer")
+                } ?: DEFAULT_ATTACHMENT_QUOTA_BYTES,
                 androidPublicUrl = (env["ANDROID_PUBLIC_URL"] ?: env["RENDER_EXTERNAL_URL"])?.trimEnd('/')?.takeIf(String::isNotEmpty),
                 connectionKeyMaterial = connectionKeyMaterial(env),
             )

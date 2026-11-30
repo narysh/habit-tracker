@@ -101,6 +101,21 @@ class AttachmentStorageTest {
         }
     }
 
+    @Test fun `attachment quota defaults to 100 MiB and can only be configured within safe bounds`() {
+        val base = mapOf("MCP_CLIENT_SECRET" to "synthetic-secret-".repeat(3), "DB_PASSWORD" to "test-db-password")
+        assertEquals(DEFAULT_ATTACHMENT_QUOTA_BYTES, Settings.fromEnvironment(base).attachmentQuotaBytes)
+        assertEquals(256L * 1024 * 1024, Settings.fromEnvironment(base + ("ATTACHMENT_QUOTA_BYTES" to (256L * 1024 * 1024).toString())).attachmentQuotaBytes)
+        assertFailsWith<IllegalArgumentException> {
+            Settings.fromEnvironment(base + ("ATTACHMENT_QUOTA_BYTES" to "not-a-number"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Settings.fromEnvironment(base + ("ATTACHMENT_QUOTA_BYTES" to (20L * 1024 * 1024 - 1).toString()))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Settings.fromEnvironment(base + ("ATTACHMENT_QUOTA_BYTES" to (101L * 1024 * 1024 * 1024).toString()))
+        }
+    }
+
     @Test fun `hosted mode requires HTTPS object storage public origin and stable connection key material`() {
         val hosted = mapOf(
             "MCP_CLIENT_SECRET" to "synthetic-secret-".repeat(3),

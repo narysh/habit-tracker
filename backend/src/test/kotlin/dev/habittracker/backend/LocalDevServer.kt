@@ -13,7 +13,7 @@ fun main() {
     val password=requireNotNull(System.getenv("DB_PASSWORD")) { "Use scripts/Start-Backend.ps1" }
     require(Regex("[A-Za-z0-9_-]{32,}").matches(password))
     Files.createDirectories(root)
-    val postgres=EmbeddedPostgres.builder().setDataDirectory(root.toFile()).setCleanDataDirectory(false).setPort(5433).setConnectConfig("password",password)
+    val postgres=testPostgresBuilder().setDataDirectory(root.toFile()).setCleanDataDirectory(false).setPort(5433).setConnectConfig("password",password)
         .setServerConfig("listen_addresses","127.0.0.1").setServerConfig("fsync","on")
         .setServerConfig("synchronous_commit","on").setServerConfig("full_page_writes","on").setServerConfig("max_connections","40").start()
     // Bootstrap the private development database, then require password auth over loopback.
