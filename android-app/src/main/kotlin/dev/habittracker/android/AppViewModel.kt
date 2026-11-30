@@ -29,6 +29,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val app=application as HabitApplication
     private val repository=MutableStateFlow(app.repository())
     val session=MutableStateFlow(app.preferences.current())
+    val recoveryCode=MutableStateFlow<String?>(null)
     val items=repository.flatMapLatest { it?.items ?: flowOf(emptyList()) }.stateIn(viewModelScope,SharingStarted.WhileSubscribed(0),emptyList())
     val conflicts=repository.flatMapLatest { it?.conflicts ?: flowOf(emptyList()) }.stateIn(viewModelScope,SharingStarted.WhileSubscribed(0),emptyList())
     val files=repository.flatMapLatest { it?.files ?: flowOf(emptyList()) }.stateIn(viewModelScope,SharingStarted.WhileSubscribed(0),emptyList())
@@ -53,13 +54,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             backupPreview.value=null
         }
     }
-    suspend fun findServer() {
-        try { prepareConnection() }
+    suspend fun findServer(forceDiscovery: Boolean=false) {
+        try {
+            syncStatus.value="Проверяем сервер…"
+            val url=prepareConnection(forceDiscovery=forceDiscovery)
+            syncStatus.value=if(url.isBlank()) "Адрес сервера не найден" else "Сервер доступен"
+        }
         catch(e: java.io.IOException) { syncStatus.value="Нет связи с сервером. Повторим автоматически." }
         catch(e: IllegalArgumentException) { syncStatus.value=e.message ?: "Ошибка адреса сервера" }
     }
-    private suspend fun prepareConnection(refreshProviders: Boolean = true): String = withContext(Dispatchers.IO) {
-        val url=app.resolveAccountServer() ?: serverUrl.value
+    fun retryServerConnection() = action {
+        busy.value=true
+        try { findServer(forceDiscovery=true) } finally { busy.value=false }
+    }
+    private suspend fun prepareConnection(refreshProviders: Boolean = true,forceDiscovery: Boolean=false): String = withContext(Dispatchers.IO) {
+        val url=app.resolveAccountServer(forceDiscovery) ?: serverUrl.value
         if(url.isNotBlank()) {
             repository.value=app.repository()
             serverUrl.value=url
@@ -161,9 +170,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val normalized=(if(automatic) prepareConnection() else url).trim().trimEnd('/')
                 val result=Api(normalized).post<Credentials,Session>("/api/v1/auth/${if(register) "register" else "login"}",Credentials(email.trim(),password))
                 UUID.fromString(result.userId)
+                val sanitized=result.copy(recoveryCode=null)
                 clearPrivatePreviewForAccountChange(result.userId,normalized)
-                app.preferences.save(result,normalized,automatic=automatic)
-                repository.value=app.repository(); session.value=result; periodic(); synchronize()
+                app.preferences.save(sanitized,normalized,automatic=automatic)
+                repository.value=app.repository(); session.value=sanitized; recoveryCode.value=if(register) result.recoveryCode else null
+                if(register && result.recoveryCode==null) message.value="Сервер создал аккаунт, но не выдал код восстановления. Войди в аккаунт и выпусти код в настройках."
+                periodic(); synchronize()
             } catch(e: CancellationException) {
                 throw e
             } catch(e: Exception) {
@@ -171,6 +183,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally { busy.value=false }
         }
     }
+    fun recoverAccount(url: String,email: String,code: String,newPassword: String) {
+        busy.value=true
+        authError.value=null
+        action {
+            try {
+                val automatic=app.preferences.automatic()
+                val normalized=(if(automatic) prepareConnection() else url).trim().trimEnd('/')
+                val result=Api(normalized).post<RecoveryRequest,Session>("/api/v1/auth/recover",RecoveryRequest(email.trim(),code.trim(),newPassword))
+                UUID.fromString(result.userId)
+                val sanitized=result.copy(recoveryCode=null)
+                clearPrivatePreviewForAccountChange(result.userId,normalized)
+                app.preferences.save(sanitized,normalized,automatic=automatic)
+                serverUrl.value=normalized;repository.value=app.repository();session.value=sanitized;recoveryCode.value=result.recoveryCode
+                periodic();synchronize()
+            } catch(e: CancellationException) { throw e }
+              catch(e: Exception) { authError.value=e.message ?: "Не удалось восстановить аккаунт" }
+            finally { busy.value=false }
+        }
+    }
+    fun requestRecoveryCode(currentPassword: String,after: ()->Unit = {}) = action {
+        busy.value=true
+        try {
+            val account=requireNotNull(session.value) { "Сначала войди в аккаунт" }
+            val response=Api(app.preferences.url()) { account.token }.post<RecoveryCodeRequest,RecoveryCodeResponse>(
+                "/api/v1/account/recovery-code",RecoveryCodeRequest(currentPassword)
+            )
+            recoveryCode.value=response.code
+            withContext(Dispatchers.Main) { after() }
+        } finally { busy.value=false }
+    }
+    fun dismissRecoveryCode() { recoveryCode.value=null }
     private fun periodic() {
         val work=PeriodicWorkRequestBuilder<SyncWorker>(15,TimeUnit.MINUTES).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
         WorkManager.getInstance(app).enqueueUniquePeriodicWork("account-sync",ExistingPeriodicWorkPolicy.UPDATE,work)

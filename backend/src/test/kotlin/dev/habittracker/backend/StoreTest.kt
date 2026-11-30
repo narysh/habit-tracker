@@ -23,6 +23,25 @@ class StoreTest {
     @AfterAll fun stop() { if(::store.isInitialized) store.close(); if(::postgres.isInitialized) postgres.close() }
     private fun account() = store.register(Credentials("${UUID.randomUUID()}@test.invalid","test-password-123"))
     private fun mutation(content: Content = TaskContent("Проверить"),id: String = UUID.randomUUID().toString(),version: Long = 0) = Mutation(UUID.randomUUID().toString(),id,version,content)
+    @Test fun `recovery code is one time and recovery revokes prior sessions`() {
+        val email="${UUID.randomUUID()}@recovery.test"
+        val original=store.register(Credentials(email,"old-password-123"))
+        val oldCode=checkNotNull(original.recoveryCode)
+        val secondSession=store.login(Credentials(email,"old-password-123"))
+        assertFailsWith<ApiFailure> { store.issueRecoveryCode(original.userId,original.token,"wrong-password") }
+        val rotated=store.issueRecoveryCode(original.userId,original.token,"old-password-123").code
+        assertNotEquals(oldCode,rotated)
+        assertFailsWith<ApiFailure> { store.recoverAccount(RecoveryRequest(email,oldCode,"new-password-123")) }
+
+        val recovered=store.recoverAccount(RecoveryRequest(email,rotated,"new-password-123"))
+        assertNotNull(recovered.recoveryCode)
+        assertNull(store.authenticate(original.token))
+        assertNull(store.authenticate(secondSession.token))
+        assertEquals(email,store.login(Credentials(email,"new-password-123")).email)
+        assertFailsWith<ApiFailure> { store.login(Credentials(email,"old-password-123")) }
+        assertFailsWith<ApiFailure> { store.recoverAccount(RecoveryRequest(email,rotated,"another-password-123")) }
+        assertEquals(email,checkNotNull(store.authenticate(recovered.token)).email)
+    }
     @Test fun `MCP delete request waits for app approval and checks current version`() {
         val owner=account();val other=account()
         val item=store.mutate(owner.userId,mutation(TaskContent("Сохранить до подтверждения"))).item!!

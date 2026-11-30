@@ -258,11 +258,11 @@ class HabitApplication : android.app.Application() {
     val discovery by lazy { ServerDiscovery(this) }
     @Volatile private var cached: Repository? = null
     override fun onCreate() { super.onCreate(); preferences=SessionPreferences(this);shareInbox=ShareInbox(this) }
-    fun resolveAccountServer(): String? {
+    fun resolveAccountServer(forceDiscovery: Boolean=false): String? {
         if (!preferences.automatic()) return preferences.current()?.let { preferences.url() }
         val active = preferences.current()
         val previousUrl = preferences.url()
-        val verified = discovery.resolve()
+        val verified = discovery.resolve(forceDiscovery)
         if (BuildConfig.BACKEND_ORIGIN.isEmpty()) preferences.followDiscoveredServer(active, previousUrl, verified)
         return if (preferences.current() == null && preferences.automatic()) verified else preferences.url()
     }

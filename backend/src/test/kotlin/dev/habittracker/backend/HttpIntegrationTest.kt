@@ -32,6 +32,25 @@ class HttpIntegrationTest {
             setBody(WireJson.encodeToString(AccountDeletionRequest(confirmation)))
         }
 
+    @Test fun `recovery endpoint rotates code and revokes existing sessions`() = testApplication {
+        application { backendModule(settings, store) }
+        val account = user()
+        val oldCode = checkNotNull(account.recoveryCode)
+        val response = client.post("/api/v1/auth/recover") {
+            contentType(ContentType.Application.Json)
+            setBody(WireJson.encodeToString(RecoveryRequest(account.email, oldCode, "recovered-password-123")))
+        }
+        assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
+        val recovered = WireJson.decodeFromString<Session>(response.bodyAsText())
+        assertNotNull(recovered.recoveryCode)
+        assertNull(store.authenticate(account.token))
+        assertEquals(account.email, store.login(Credentials(account.email, "recovered-password-123")).email)
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/api/v1/auth/recover") {
+            contentType(ContentType.Application.Json)
+            setBody(WireJson.encodeToString(RecoveryRequest(account.email, oldCode, "another-password-123")))
+        }.status)
+    }
+
     @Test fun `account deletion requires recent app sign in and confirmation and preserves other accounts`() = testApplication {
         application { backendModule(settings, store) }
         val owner = user()

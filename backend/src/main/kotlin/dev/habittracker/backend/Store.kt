@@ -89,15 +89,63 @@ class Store(
         require(email.length <= 254 && Regex("[^\\s@]+@[^\\s@]+\\.[^\\s@]+").matches(email)) { "Некорректный email" }
         require(credentials.password.length in 10..128) { "Пароль: от 10 до 128 символов" }
         val hash = Passwords.hash(credentials.password)
+        val recoveryCode = secret()
         val id = UUID.randomUUID().toString()
         try {
-            tx { c -> c.prepareStatement("INSERT INTO users(id,email,password_hash) VALUES (?::uuid,?,?)").use {
-                it.setString(1,id); it.setString(2,email); it.setString(3,hash); it.executeUpdate()
+            tx { c -> c.prepareStatement("INSERT INTO users(id,email,password_hash,recovery_code_hash) VALUES (?::uuid,?,?,?)").use {
+                it.setString(1,id); it.setString(2,email); it.setString(3,hash); it.setString(4,digest(recoveryCode)); it.executeUpdate()
             } }
         } catch (e: java.sql.SQLException) {
             if (e.sqlState == "23505") throw ApiFailure(409,"Этот email уже зарегистрирован") else throw e
         }
-        return newSession(Identity(id,email,setOf("tracker:read","tracker:write")))
+        return newSession(Identity(id,email,setOf("tracker:read","tracker:write"))).copy(recoveryCode=recoveryCode)
+    }
+    fun recoverAccount(request: RecoveryRequest): Session {
+        val email=normalize(request.email)
+        require(email.length<=254 && Regex("[^\\s@]+@[^\\s@]+\\.[^\\s@]+").matches(email)) { "Неверный email или код восстановления" }
+        require(Regex("[A-Za-z0-9_-]{43}").matches(request.code)) { "Неверный email или код восстановления" }
+        require(request.newPassword.length in 10..128) { "Пароль: от 10 до 128 символов" }
+        val passwordHash=Passwords.hash(request.newPassword)
+        val nextCode=secret()
+        return tx { c ->
+            val account=c.prepareStatement("SELECT id::text,email,recovery_code_hash FROM users WHERE email=? FOR UPDATE").use { p ->
+                p.setString(1,email);p.executeQuery().use { r -> if(r.next()) Triple(r.getString(1),r.getString(2),r.getString(3)) else null }
+            } ?: throw ApiFailure(401,"Неверный email или код восстановления")
+            val storedHash=account.third
+            if(storedHash==null || !equalSecrets(digest(request.code),storedHash)) throw ApiFailure(401,"Неверный email или код восстановления")
+            c.prepareStatement("UPDATE users SET password_hash=?,recovery_code_hash=? WHERE id=?::uuid").use { p ->
+                p.setString(1,passwordHash);p.setString(2,digest(nextCode));p.setString(3,account.first);p.executeUpdate()
+            }
+            c.prepareStatement("DELETE FROM sessions WHERE user_id=?::uuid").use { it.setString(1,account.first);it.executeUpdate() }
+            c.prepareStatement("DELETE FROM oauth_authorization_requests WHERE approved_user_id=?::uuid").use { it.setString(1,account.first);it.executeUpdate() }
+            c.prepareStatement("DELETE FROM oauth_authorization_codes WHERE user_id=?::uuid").use { it.setString(1,account.first);it.executeUpdate() }
+            val identity=Identity(account.first,account.second,setOf("tracker:read","tracker:write"))
+            createSession(c,identity).copy(recoveryCode=nextCode)
+        }
+    }
+    fun issueRecoveryCode(userId: String,currentToken: String,currentPassword: String): RecoveryCodeResponse {
+        val code=secret()
+        tx { c ->
+            lockAccount(c,userId)
+            val passwordHash=c.prepareStatement("SELECT password_hash FROM users WHERE id=?::uuid").use { p ->
+                p.setString(1,userId);p.executeQuery().use { r -> if(r.next()) r.getString(1) else throw ApiFailure(401,"Войди в аккаунт") }
+            }
+            if(passwordHash!=null) {
+                if(!Passwords.verify(currentPassword,passwordHash)) throw ApiFailure(401,"Неверный текущий пароль")
+            } else {
+                require(currentPassword.isEmpty()) { "У аккаунта пока нет пароля — оставь поле текущего пароля пустым" }
+                val recentlyAuthenticated=c.prepareStatement("""SELECT 1 FROM sessions
+                    WHERE token_hash=? AND user_id=?::uuid AND expires_at>now()
+                    AND issued_at>=now()-INTERVAL '10 minutes'""").use { p ->
+                    p.setString(1,digest(currentToken));p.setString(2,userId);p.executeQuery().use { it.next() }
+                }
+                if(!recentlyAuthenticated) throw ApiFailure(401,"Сначала войди через привязанный способ ещё раз")
+            }
+            c.prepareStatement("UPDATE users SET recovery_code_hash=? WHERE id=?::uuid").use { p ->
+                p.setString(1,digest(code));p.setString(2,userId);p.executeUpdate()
+            }
+        }
+        return RecoveryCodeResponse(code)
     }
     fun checkPassword(credentials: Credentials): Identity? {
         require(credentials.password.length <= 128)

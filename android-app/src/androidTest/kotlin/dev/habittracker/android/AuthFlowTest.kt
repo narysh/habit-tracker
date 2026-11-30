@@ -61,6 +61,10 @@ class AuthFlowTest {
             compose.onNodeWithTag("login-password").performScrollTo().performTextClearance()
             compose.onNodeWithTag("login-password").performTextInput(password)
             compose.onNodeWithTag("login-submit").performScrollTo().performClick()
+            compose.waitUntil(20_000) { app.preferences.current() != null && vm.recoveryCode.value != null }
+            assertNotNull("Registration must issue a one-time recovery code",vm.recoveryCode.value)
+            compose.onNodeWithTag("recovery-code").assertExists()
+            compose.onNodeWithText("Я сохранил код").performClick()
             compose.waitUntil(20_000) {
                 compose.onAllNodesWithText("Сегодня").fetchSemanticsNodes().isNotEmpty() && app.preferences.current() != null
             }

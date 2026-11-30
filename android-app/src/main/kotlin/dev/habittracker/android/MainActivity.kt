@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -146,6 +147,7 @@ private fun Content.description(): String = when(this) {
     var settings by remember { mutableStateOf(false) }
     var confirmAccountDeletion by remember { mutableStateOf(false) }
     var changePasswordDialog by remember { mutableStateOf(false) }
+    var recoveryCodeRequest by remember { mutableStateOf(false) }
     var connection by remember { mutableStateOf(false) }
     var socialSettings by remember { mutableStateOf(false) }
     var chatGptLink by remember(session?.userId) { mutableStateOf(false) }
@@ -181,6 +183,7 @@ private fun Content.description(): String = when(this) {
     val shortcut by vm.app.shortcut.collectAsStateWithLifecycle()
     val backupPreview by vm.backupPreview.collectAsStateWithLifecycle()
     val reminderOptions by vm.reminderSettings.collectAsStateWithLifecycle()
+    val recoveryCode by vm.recoveryCode.collectAsStateWithLifecycle()
     val pendingMcpActions by vm.pendingMcpActions.collectAsStateWithLifecycle()
     LaunchedEffect(shareError){shareError?.let {vm.message.value=it;vm.app.shareInbox.error.value=null}}
     val currentServerUrl = vm.app.preferences.url().trimEnd('/')
@@ -358,6 +361,8 @@ private fun Content.description(): String = when(this) {
     history?.let { item -> HabitHistory(item,visible,now,{date,checked -> vm.mark(item,date,checked)},{history=null}) }
     if(socialSettings) SocialAccountDialog(vm) { socialSettings=false }
     if(changePasswordDialog) ChangePasswordDialog(vm,{changePasswordDialog=false})
+    if(recoveryCodeRequest) RecoveryCodeRequestDialog(vm,{recoveryCodeRequest=false})
+    recoveryCode?.let { RecoveryCodeDisplayDialog(vm,it) }
     if(chatGptLink) session?.let { account -> ChatGptLinkDialog(vm, account) { chatGptLink=false } }
     if(mobileChatSetup) MobileChatGptSetupDialog { mobileChatSetup=false }
     if(connection) ConnectionDialog(vm) { connection=false }
@@ -383,7 +388,39 @@ private fun Content.description(): String = when(this) {
         }){Text("Разрешить уведомления")}},
         dismissButton={TextButton(onClick={notificationPermissionPrompt=false}){Text("Не сейчас")}}
     )
-    if(settings) AlertDialog(onDismissRequest={settings=false},title={Text("Настройки")},text={ Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) { Text(session?.email.orEmpty()); Text("Сервер: ${vm.app.preferences.url()}"); TextButton(onClick={settings=false;changePasswordDialog=true}) {Text("Изменить пароль")}; TextButton(onClick={settings=false;feature="backup"}) {Text("Резервные копии")}; TextButton(onClick={settings=false;feature="reminders"}) {Text("Напоминания")}; TextButton(onClick={openNotificationSettings(context)}) {Text("Настройки уведомлений Android")}; TextButton(onClick={settings=false;socialSettings=true}) {Text("Способы входа")}; TextButton(onClick={settings=false;chatGptLink=true}) {Text("Подключить ChatGPT через MCP")}; TextButton(onClick={settings=false;mobileChatSetup=true}) {Text("Настроить импорт из ChatGPT на телефоне")}; TextButton(onClick={settings=false;connection=true}) {Text("Подключение к серверу")}; Text("Данные сохраняются на телефоне и синхронизируются при подключении. Напоминания могут задерживаться из-за ограничений Android."); TextButton(onClick={settings=false;vm.synchronize()}) {Text("Синхронизировать сейчас")}; TextButton(onClick={settings=false;vm.logout()}) {Text("Выйти из аккаунта")}; HorizontalDivider(); TextButton(onClick={settings=false;confirmAccountDeletion=true},colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colorScheme.error)) {Text("Удалить аккаунт и все данные")} } },confirmButton={TextButton(onClick={settings=false}) {Text("Готово")}})
+    if(settings) AlertDialog(onDismissRequest={settings=false},title={Text("Настройки")},text={ Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) { Text(session?.email.orEmpty()); Text("Сервер: ${vm.app.preferences.url()}"); TextButton(onClick={settings=false;changePasswordDialog=true}) {Text("Изменить пароль")}; TextButton(onClick={settings=false;recoveryCodeRequest=true}) {Text("Код восстановления")}; TextButton(onClick={settings=false;feature="backup"}) {Text("Резервные копии")}; TextButton(onClick={settings=false;feature="reminders"}) {Text("Напоминания")}; TextButton(onClick={openNotificationSettings(context)}) {Text("Настройки уведомлений Android")}; TextButton(onClick={settings=false;socialSettings=true}) {Text("Способы входа")}; TextButton(onClick={settings=false;chatGptLink=true}) {Text("Подключить ChatGPT через MCP")}; TextButton(onClick={settings=false;mobileChatSetup=true}) {Text("Настроить импорт из ChatGPT на телефоне")}; TextButton(onClick={settings=false;connection=true}) {Text("Подключение к серверу")}; Text("Данные сохраняются на телефоне и синхронизируются при подключении. Напоминания могут задерживаться из-за ограничений Android."); TextButton(onClick={settings=false;vm.synchronize()}) {Text("Синхронизировать сейчас")}; TextButton(onClick={settings=false;vm.logout()}) {Text("Выйти из аккаунта")}; HorizontalDivider(); TextButton(onClick={settings=false;confirmAccountDeletion=true},colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colorScheme.error)) {Text("Удалить аккаунт и все данные")} } },confirmButton={TextButton(onClick={settings=false}) {Text("Готово")}})
+}
+@Composable private fun RecoveryCodeRequestDialog(vm: AppViewModel,onClose: ()->Unit) {
+    var password by remember { mutableStateOf("") }
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    AlertDialog(
+        onDismissRequest={if(!busy) onClose()},
+        title={Text("Код восстановления")},
+        text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            Text("Новый код станет единственным действующим. Сохрани его в надёжном месте: повторно показать этот код будет нельзя.")
+            OutlinedTextField(password,{password=it},label={Text("Текущий пароль, если есть")},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth())
+            Text("Для аккаунта без пароля оставь поле пустым и выпусти код в течение 10 минут после входа.",style=MaterialTheme.typography.bodySmall)
+            if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        }},
+        confirmButton={TextButton(enabled=!busy,onClick={vm.requestRecoveryCode(password,onClose)}){Text(if(busy) "Создаю…" else "Выпустить код")}},
+        dismissButton={TextButton(enabled=!busy,onClick=onClose){Text("Отмена")}},
+    )
+}
+@Composable private fun RecoveryCodeDisplayDialog(vm: AppViewModel,code: String) {
+    val context=LocalContext.current
+    AlertDialog(
+        onDismissRequest={},
+        title={Text("Сохрани код восстановления")},
+        text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            Text("Это одноразовый секрет. Он не сохраняется в приложении и показывается только сейчас. Не отправляй его в чаты.")
+            Text(code,style=MaterialTheme.typography.titleMedium,fontFamily=FontFamily.Monospace,modifier=Modifier.fillMaxWidth().testTag("recovery-code"))
+            TextButton(onClick={
+                val clipboard=context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Habit Tracker recovery code",code))
+            }) {Text("Скопировать")}
+        }},
+        confirmButton={TextButton(onClick=vm::dismissRecoveryCode){Text("Я сохранил код")}},
+    )
 }
 @Composable private fun ChangePasswordDialog(vm: AppViewModel,onClose: ()->Unit) {
     var current by remember { mutableStateOf("") }
@@ -438,6 +475,7 @@ private fun Content.description(): String = when(this) {
 }
 @Composable private fun LoginScreen(vm: AppViewModel,modifier: Modifier) {
     var email by rememberSaveable { mutableStateOf("") }; var password by remember { mutableStateOf("") }
+    var recoveryMode by rememberSaveable { mutableStateOf(false) }; var recoveryCode by rememberSaveable { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var url by rememberSaveable { mutableStateOf(vm.app.preferences.url()) }; var register by rememberSaveable { mutableStateOf(false) }
     val busy by vm.busy.collectAsStateWithLifecycle()
@@ -449,25 +487,30 @@ private fun Content.description(): String = when(this) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
         Spacer(Modifier.height(42.dp)); Text("Habit Tracker",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold,color=MaterialTheme.colorScheme.primary)
         Text("Задачи, заметки и привычки",style=MaterialTheme.typography.titleLarge)
-        Text(if(register) "Создай свой аккаунт" else "Войди, чтобы синхронизировать данные")
+        Text(if(recoveryMode) "Восстанови пароль одноразовым кодом" else if(register) "Создай свой аккаунт" else "Войди, чтобы синхронизировать данные")
         OutlinedTextField(email,{email=it;vm.authError.value=null},label={Text("Email")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Email),singleLine=true,modifier=Modifier.fillMaxWidth().testTag("login-email"))
+        if(recoveryMode) OutlinedTextField(recoveryCode,{recoveryCode=it;vm.authError.value=null},label={Text("Код восстановления")},singleLine=true,modifier=Modifier.fillMaxWidth().testTag("recovery-input-code"))
         OutlinedTextField(
             value=password,
             onValueChange={password=it;vm.authError.value=null},
-            label={Text("Пароль${if(register) " — от 10 символов" else ""}")},
+            label={Text(if(recoveryMode) "Новый пароль — от 10 символов" else "Пароль${if(register) " — от 10 символов" else ""}")},
             visualTransformation=if(passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
             trailingIcon={TextButton(onClick={passwordVisible=!passwordVisible}) { Text(if(passwordVisible) "Скрыть" else "Показать") }},
             singleLine=true,
             modifier=Modifier.fillMaxWidth().testTag("login-password")
         )
-        SocialButtons(vm,false)
+        if(!recoveryMode) SocialButtons(vm,false)
         authError?.let { Text(it,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodyMedium,modifier=Modifier.testTag("auth-error")) }
         TextButton(onClick={advanced=!advanced;vm.automaticConnection(!advanced)}) { Text(if(advanced) "Использовать автоматическое подключение" else "Дополнительные настройки") }
         if(advanced) OutlinedTextField(url,{url=it;vm.manualAddress(it)},label={Text("Адрес сервера")},singleLine=true,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri),modifier=Modifier.fillMaxWidth())
-        else Text(if(url.isBlank()) connectionStatus else "Сервер подключён автоматически",style=MaterialTheme.typography.bodySmall)
-        Button(onClick={vm.login(url,email,password,register)},enabled=!busy && url.isNotBlank() && email.isNotBlank() && password.isNotBlank(),modifier=Modifier.fillMaxWidth().height(52.dp).testTag("login-submit")) { Text(if(busy) "Подключение…" else if(register) "Создать аккаунт" else "Войти") }
-        TextButton(onClick={register=!register;vm.authError.value=null},modifier=Modifier.testTag("login-toggle-mode")) {Text(if(register) "Уже есть аккаунт? Войти" else "Нет аккаунта? Зарегистрироваться")}
-        Text("В первой версии email используется как логин. Подтверждение почты и восстановление пароля пока недоступны.",style=MaterialTheme.typography.bodySmall)
+        else Row(verticalAlignment=Alignment.CenterVertically) {
+            Text(connectionStatus,modifier=Modifier.weight(1f),style=MaterialTheme.typography.bodySmall)
+            TextButton(onClick=vm::retryServerConnection,enabled=!busy,modifier=Modifier.testTag("server-retry")) { Text("Повторить") }
+        }
+        Button(onClick={if(recoveryMode) vm.recoverAccount(url,email,recoveryCode,password) else vm.login(url,email,password,register)},enabled=!busy && url.isNotBlank() && email.isNotBlank() && password.isNotBlank() && (!recoveryMode || recoveryCode.isNotBlank()),modifier=Modifier.fillMaxWidth().height(52.dp).testTag("login-submit")) { Text(if(busy) "Подключение…" else if(recoveryMode) "Восстановить пароль" else if(register) "Создать аккаунт" else "Войти") }
+        if(!register) TextButton(onClick={recoveryMode=!recoveryMode;password="";vm.authError.value=null},modifier=Modifier.testTag("login-recovery-toggle")) {Text(if(recoveryMode) "Назад ко входу" else "Забыл пароль? Восстановить по коду")}
+        if(!recoveryMode) TextButton(onClick={register=!register;vm.authError.value=null},modifier=Modifier.testTag("login-toggle-mode")) {Text(if(register) "Уже есть аккаунт? Войти" else "Нет аккаунта? Зарегистрироваться")}
+        Text(if(register) "Email используется как логин. После регистрации сохрани одноразовый код восстановления." else "Если код потерян, войди через привязанный Google, Яндекс или VK. Для аккаунта только с паролем без кода восстановление недоступно.",style=MaterialTheme.typography.bodySmall)
     }
 }
 @Composable private fun SectionTitle(text: String) { Text(text,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.Bold,modifier=Modifier.padding(top=10.dp)) }

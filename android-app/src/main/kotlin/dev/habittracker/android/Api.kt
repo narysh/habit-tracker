@@ -33,7 +33,7 @@ class SessionPreferences(context: Context) {
     @Synchronized
     fun save(session: Session,baseUrl: String,storageKey: String = prefs.getString("store-${session.userId}-$baseUrl",null) ?: (session.userId + "-" + baseUrl.hashCode().toUInt().toString(16)), automatic: Boolean = automatic()) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE,key()) }
-        val payload = cipher.doFinal(WireJson.encodeToString(session).toByteArray())
+        val payload = cipher.doFinal(WireJson.encodeToString(session.copy(recoveryCode=null)).toByteArray())
         val encoded = Base64.encodeToString(cipher.iv,Base64.NO_WRAP) + ":" + Base64.encodeToString(payload,Base64.NO_WRAP)
         check(prefs.edit().putString("session",encoded).putString("url",baseUrl).putString("storageKey",storageKey).putString("store-${session.userId}-$baseUrl",storageKey).putBoolean("automatic",automatic).commit())
     }

@@ -54,6 +54,7 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
     val connectionIdentity=ConnectionIdentity(settings.files.resolve(".connection-identity"),settings.connectionKeyMaterial)
     val throttle = loginThrottle
     val linkThrottle = LoginThrottle(store = store)
+    val recoveryThrottle = LoginThrottle(maxAttemptsPerMinute = 5,store = store)
     val socialPollThrottle = LoginThrottle(maxAttemptsPerMinute = 40, store = store)
     monitor.subscribe(ApplicationStopped) { attachmentStorage.close() }
     launch(Dispatchers.IO) {
@@ -92,12 +93,12 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
             val origin = call.request.header(HttpHeaders.Origin)
             if(origin != null && origin !in setOf(settings.publicUrl,"https://chatgpt.com")) throw ApiFailure(403,"Origin rejected")
             val path = call.request.path()
-            if(path == "/mcp" || (path.startsWith("/api/v1/") && !path.startsWith("/api/v1/auth/social/") && path !in setOf("/api/v1/auth/register","/api/v1/auth/login"))) {
+            if(path == "/mcp" || (path.startsWith("/api/v1/") && !path.startsWith("/api/v1/auth/social/") && path !in setOf("/api/v1/auth/register","/api/v1/auth/login","/api/v1/auth/recover"))) {
                 val token = call.request.header(HttpHeaders.Authorization)?.takeIf { it.startsWith("Bearer ") }?.removePrefix("Bearer ").orEmpty()
                 val identity = withContext(Dispatchers.IO) {
                     when {
                         settings.publicPlugin && path == "/mcp" -> store.authenticatePlugin(token, settings.clientId, settings.resource)
-                        else -> store.authenticate(token, appSessionOnly = settings.publicPlugin || path in setOf("/api/v1/account/delete", "/api/v1/account/password") || path.startsWith("/api/v1/mcp/pending-actions"))
+                        else -> store.authenticate(token, appSessionOnly = settings.publicPlugin || path in setOf("/api/v1/account/delete", "/api/v1/account/password", "/api/v1/account/recovery-code") || path.startsWith("/api/v1/mcp/pending-actions"))
                     }
                 }
                 if(identity == null) {
@@ -160,6 +161,15 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
                 val credentials = call.receive<Credentials>()
                 call.respond(withContext(Dispatchers.IO) { store.login(credentials) })
             }
+            post("/auth/recover") {
+                val request=call.receive<RecoveryRequest>()
+                val session=withContext(Dispatchers.IO) {
+                    recoveryThrottle.check("recover-ip:${call.rateLimitHost(settings)}")
+                    recoveryThrottle.check("recover-email:${request.email.trim().lowercase()}")
+                    store.recoverAccount(request)
+                }
+                call.respond(session)
+            }
             post("/logout") { withContext(Dispatchers.IO) { store.revoke(call.attributes[tokenKey]) }; call.respond(HttpStatusCode.NoContent) }
             post("/account/revoke-sessions") { withContext(Dispatchers.IO) { store.revokeAll(call.attributes[identityKey].userId) }; call.respond(HttpStatusCode.NoContent) }
             post("/account/password") {
@@ -169,6 +179,15 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
                     store.changePassword(identity.userId, call.attributes[tokenKey], request.currentPassword, request.newPassword)
                 }
                 call.respond(HttpStatusCode.NoContent)
+            }
+            post("/account/recovery-code") {
+                val identity=call.attributes[identityKey]
+                withContext(Dispatchers.IO) { linkThrottle.check("recovery-code:${identity.userId}") }
+                val request=call.receive<RecoveryCodeRequest>()
+                val response=withContext(Dispatchers.IO) {
+                    store.issueRecoveryCode(identity.userId,call.attributes[tokenKey],request.currentPassword)
+                }
+                call.respond(response)
             }
             post("/account/delete") {
                 require(call.receive<AccountDeletionRequest>().confirmation == "DELETE") { "Подтверди удаление аккаунта" }

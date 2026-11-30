@@ -48,8 +48,8 @@ android {
         applicationId = "dev.habittracker.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = releaseVersion ?: "0.5.0-preview.9"
+        versionCode = 15
+        versionName = releaseVersion ?: "0.5.0-preview.11"
         buildConfigField("String", "BACKEND_ORIGIN", "\"$backendOrigin\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
