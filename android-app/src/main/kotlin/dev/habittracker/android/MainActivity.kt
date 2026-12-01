@@ -144,6 +144,8 @@ private fun Content.description(): String = when(this) {
     val snackbar=remember { SnackbarHostState() }
     LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it); vm.message.value=null } }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val importedTab by vm.importedTab.collectAsStateWithLifecycle()
+    LaunchedEffect(importedTab) { importedTab?.let { tab=it; vm.consumeImportedTab() } }
     var settings by remember { mutableStateOf(false) }
     var confirmAccountDeletion by remember { mutableStateOf(false) }
     var changePasswordDialog by remember { mutableStateOf(false) }
@@ -179,6 +181,7 @@ private fun Content.description(): String = when(this) {
         }
     }
     val incoming by vm.app.shareInbox.drafts.collectAsStateWithLifecycle()
+    val failedAutoSaveDraftIds by vm.failedAutoSaveDraftIds.collectAsStateWithLifecycle()
     val shareError by vm.app.shareInbox.error.collectAsStateWithLifecycle()
     val shortcut by vm.app.shortcut.collectAsStateWithLifecycle()
     val backupPreview by vm.backupPreview.collectAsStateWithLifecycle()
@@ -187,12 +190,9 @@ private fun Content.description(): String = when(this) {
     val pendingMcpActions by vm.pendingMcpActions.collectAsStateWithLifecycle()
     LaunchedEffect(shareError){shareError?.let {vm.message.value=it;vm.app.shareInbox.error.value=null}}
     val currentServerUrl = vm.app.preferences.url().trimEnd('/')
-    val autoSaveDraft = incoming.firstOrNull { it.autoSave && it.ownerUserId == session?.userId && it.ownerServerUrl?.trimEnd('/') == currentServerUrl }
-    LaunchedEffect(autoSaveDraft?.id, session?.userId, currentServerUrl) {
-        if (session != null && autoSaveDraft != null) {
-            val asTask = autoSaveDraft.task != null
-            vm.acceptShare(autoSaveDraft, asTask, after = { tab = when { asTask -> 1; autoSaveDraft.habit != null -> 2; else -> 3 } }, requireMatchingOwner = true)
-        }
+    val autoSaveDraft = incoming.firstOrNull {
+        it.autoSave && it.ownerUserId == session?.userId &&
+            it.ownerServerUrl?.trimEnd('/') == currentServerUrl && it.id !in failedAutoSaveDraftIds
     }
     LaunchedEffect(shortcut,session?.userId){if(shortcut && session!=null){feature="quick";vm.app.shortcut.value=false}}
     val exportPicker=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")){uri->uri?.let {vm.exportBackup(it)}}

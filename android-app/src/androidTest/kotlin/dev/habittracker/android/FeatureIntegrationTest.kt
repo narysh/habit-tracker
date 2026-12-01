@@ -63,6 +63,7 @@ class FeatureIntegrationTest {
         try {
             vm.acceptShare(draft,true,requireMatchingOwner=true)
             assertNull("Unowned legacy draft must not be silently saved into a newly signed-in account",repo.dao.item(draft.id))
+            vm.message.value=null
             vm.acceptShare(draft.copy(title="Подтверждённое название",text="Проверенный текст"),true)
             withTimeout(15000) { while(repo.dao.item(draft.id)==null && vm.message.value==null) delay(25) }
             val savedRow=repo.dao.item(draft.id)
@@ -90,10 +91,10 @@ class FeatureIntegrationTest {
             app.shareInbox.receiveDraftLink(link)
             val draft=app.shareInbox.drafts.value.single()
 
-            vm.acceptShare(draft,true,requireMatchingOwner=true)
-
-            withTimeout(15000) { while(repo.dao.item(draft.id)==null) delay(25) }
-            val saved=WireJson.decodeFromString<Item>(repo.dao.item(draft.id)!!.localJson).content as TaskContent
+            withTimeout(15000) { while(repo.dao.item(draft.id)==null && vm.message.value==null) delay(25) }
+            val savedRow=repo.dao.item(draft.id)
+            assertNotNull("Automatic import failed: ${vm.message.value}; session=${vm.session.value?.userId}; owner=${draft.ownerUserId}",savedRow)
+            val saved=WireJson.decodeFromString<Item>(savedRow!!.localJson).content as TaskContent
             assertEquals("Repository restore regression",saved.title)
             assertTrue("Successfully imported draft must leave the inbox",app.shareInbox.drafts.value.isEmpty())
         } finally {

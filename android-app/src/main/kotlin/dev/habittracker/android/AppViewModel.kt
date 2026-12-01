@@ -38,6 +38,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val message=MutableStateFlow<String?>(null)
     val authError=MutableStateFlow<String?>(null)
     val busy=MutableStateFlow(false)
+    val importedTab=MutableStateFlow<Int?>(null)
+    val failedAutoSaveDraftIds=MutableStateFlow<Set<String>>(emptySet())
     val syncStatus=MutableStateFlow("Подключение…")
     val reauthenticationRequired=MutableStateFlow(false)
     val serverUrl=MutableStateFlow(app.preferences.url())
@@ -47,7 +49,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val reminderSettings=MutableStateFlow(Reminders.settings(app))
     val pendingMcpActions=MutableStateFlow<List<PendingMcpAction>>(emptyList())
     private var socialJob: Job?=null
-    init { if(session.value!=null) { periodic(); synchronize() } }
+    init {
+        if(session.value!=null) { periodic(); synchronize() }
+        viewModelScope.launch {
+            combine(app.shareInbox.drafts,session) { drafts,activeSession ->
+                val currentUrl=app.preferences.url().trimEnd('/')
+                drafts.firstOrNull {
+                    it.autoSave && activeSession!=null && it.ownerUserId==activeSession.userId &&
+                        it.ownerServerUrl?.trimEnd('/')==currentUrl && it.id !in failedAutoSaveDraftIds.value
+                }
+            }.distinctUntilChangedBy { it?.id }
+                .collect { draft ->
+                    if(draft!=null) acceptShare(
+                        draft,
+                        draft.task!=null,
+                        after={ importedTab.value=when { draft.task!=null -> 1; draft.habit!=null -> 2; else -> 3 } },
+                        requireMatchingOwner=true,
+                    )
+                }
+        }
+    }
+    fun consumeImportedTab() { importedTab.value=null }
     private fun clearPrivatePreviewForAccountChange(newUserId: String,newServerUrl: String) {
         if(session.value?.userId!=newUserId || app.preferences.url().trimEnd('/')!=newServerUrl.trimEnd('/')) {
             backupPreview.value?.archive?.delete()
@@ -341,8 +363,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             draft.files.forEachIndexed {index,file->val id=UUID.nameUUIDFromBytes("share:${draft.id}:$index".toByteArray()).toString();repo.attach(draft.id,Uri.fromFile(java.io.File(file.path)),file.name,file.mime,id)}
             app.shareInbox.remove(draft.id)
+            failedAutoSaveDraftIds.value=failedAutoSaveDraftIds.value-draft.id
             message.value=when { draft.task!=null || asTask -> "Задача добавлена"; draft.habit!=null -> "Привычка добавлена"; else -> "Заметка добавлена" }
             withContext(Dispatchers.Main) { after() }
+        } catch(e: CancellationException) {
+            throw e
+        } catch(e: Exception) {
+            if(requireMatchingOwner) failedAutoSaveDraftIds.value=failedAutoSaveDraftIds.value+draft.id
+            throw e
         } finally {busy.value=false}
         }
     }
