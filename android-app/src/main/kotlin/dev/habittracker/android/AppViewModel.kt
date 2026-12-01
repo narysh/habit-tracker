@@ -305,14 +305,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelBackup(){backupPreview.value?.archive?.delete();backupPreview.value=null}
     fun restoreBackup() { val target=repository.value ?: return; val preview=backupPreview.value ?: return; action {busy.value=true;try{val count=Backups.restore(target,preview);cancelBackup();message.value="Восстановлено записей: $count"}finally{busy.value=false}} }
     fun acceptShare(draft: SharedDraft,asTask: Boolean,after: ()->Unit = {},requireMatchingOwner: Boolean = false) {
-        val target=repository.value ?: return
-        val targetSession=session.value ?: return
-        val targetUrl=app.preferences.url().trimEnd('/')
-        if(requireMatchingOwner && (draft.ownerUserId!=targetSession.userId || draft.ownerServerUrl?.trimEnd('/')!=targetUrl)) return
         action {
         busy.value=true
         try {
-            val repo=target
+            // A deep link can arrive while a signed-in ViewModel is still restoring its
+            // repository. Don't silently discard the one-shot auto-save in that window.
+            val repo=repository.value ?: app.repository()?.also { repository.value=it }
+                ?: error("Сначала войди в аккаунт, чтобы сохранить запись")
+            val targetSession=session.value ?: error("Сначала войди в аккаунт, чтобы сохранить запись")
+            val targetUrl=app.preferences.url().trimEnd('/')
+            if(requireMatchingOwner && (draft.ownerUserId!=targetSession.userId || draft.ownerServerUrl?.trimEnd('/')!=targetUrl)) {
+                error("Черновик принадлежит другому аккаунту. Переключи аккаунт и открой ссылку снова.")
+            }
             if(repo.dao.item(draft.id)==null) {
                 val content = when {
                     draft.task != null -> draft.task.copy(title=draft.title.trim(),description=draft.text)
