@@ -1,6 +1,8 @@
-# Постоянно доступное бесплатное демо на Northflank
+# Northflank Sandbox: демо с обязательным способом оплаты
 
-Эта схема подходит для демонстрации и закрытых технических проверок без карты: backend работает на Northflank Sandbox, а PostgreSQL и вложения — в отдельном бесплатном проекте Neon. Northflank прямо не рекомендует Sandbox для production-приложений. Здесь нет production SLA, гарантий доступности и гарантированного резервного восстановления. План включает до $20 ресурсов Northflank в месяц; не переключайся на Pay as you go и не добавляй карту. Проверяй Usage и актуальные ограничения в аккаунте. [Тариф Northflank](https://northflank.com/pricing), [ограничения бесплатного тарифа](https://northflank.com/docs/v1/application/billing/pricing-on-northflank)
+> **Важное ограничение:** Northflank требует добавить платёжный способ перед созданием любых ресурсов, даже при выборе бесплатного Sandbox. Поэтому эта схема не подходит, если нельзя вводить карту. Я не включаю оплату и не советую продолжать настройку без явного согласия владельца. Подтверждение требования: [документация Northflank по оплате](https://northflank.com/docs/v1/application/billing/pricing-on-northflank).
+
+Для демонстрации уже развёрнутого сервиса этот вариант использует Northflank Sandbox и отдельный проект Neon. Northflank не рекомендует Sandbox для production-приложений; здесь нет production SLA и гарантированного восстановления. Учитывай лимиты и правила оплаты в своём аккаунте. Без карты доступнее [Render Free + Neon](FREE_PUBLIC_BETA.md), но бесплатный Render засыпает после простоя. Ни один бесплатный стенд не подходит для единственной копии важных данных. [Тариф Northflank](https://northflank.com/pricing), [ограничения бесплатного тарифа](https://northflank.com/docs/v1/application/billing/pricing-on-northflank)
 
 Neon Free ограничен 100 CU-часами, 1 ГБ PostgreSQL и 5 ГБ объектного хранилища на проект. База автоматически приостанавливается после периода простоя (по умолчанию пять минут) и может проснуться с небольшой задержкой. Это дополнительное ограничение демо, не храни здесь единственную копию важных данных. [Лимиты Neon Free](https://neon.com/blog/neon-free-plan-1-gb-per-project), [автоприостановка Neon](https://neon.com/blog/new-usage-based-pricing)
 
@@ -20,7 +22,7 @@ pwsh -File .\scripts\New-HostedConnectionKeys.ps1
 
 ## 3. Создай сервис Northflank
 
-В Northflank создай проект в Sandbox и один **Combined service** из публичного репозитория `narysh/habit-tracker`, ветка `master`:
+Если у аккаунта уже есть платёжный способ и ты отдельно решил использовать Northflank Sandbox, создай проект и один **Combined service** из публичного репозитория `narysh/habit-tracker`, ветка `codex/public-chatgpt-plugin` (проверенная ветка демо; не используй устаревший `master`):
 
 - Build type: Dockerfile.
 - Dockerfile: `backend/Dockerfile`.

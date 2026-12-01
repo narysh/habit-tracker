@@ -199,15 +199,39 @@ def smoke(server, client_id, secret, callback, challenge):
         result = server.rpc(access, "tools/call", {"name": "complete_task", "arguments": completion})
         completed = json.loads(result["content"][0]["text"])
         require(completed["status"] == "APPLIED" and completed["item"]["content"]["completed"], "Task completion did not apply")
+        # A ChatGPT-side confirmation that the user cancels means no delete tool call is sent.
+        before_delete = server.rpc(access, "tools/call", {"name": "get_tasks", "arguments": {}})
+        require(any(item["id"] == task_item["id"] for item in json.loads(before_delete["content"][0]["text"])),
+                "Task changed without a confirmed delete tool call")
+        print("PASS cancelled AI deletion without a tool call leaves the task intact", flush=True)
+
         deletion = {"operation_id": str(uuid.uuid4()), "id": task_item["id"],
                     "expected_version": completed["item"]["version"]}
         result = server.rpc(access, "tools/call", {"name": "delete_item", "arguments": deletion})
-        require(json.loads(result["content"][0]["text"])["status"] == "APPLIED", "Task deletion did not apply")
+        pending = json.loads(result["content"][0]["text"])
+        require(pending["status"] == "PENDING" and pending["action"] == "DELETE", "MCP deletion did not wait for app approval")
+        queued = server.data("/api/v1/mcp/pending-actions", token=owner)
+        require(any(action["id"] == pending["id"] for action in queued), "Pending deletion is missing from Android")
+        require(not server.data("/api/v1/mcp/pending-actions", token=other), "Pending deletion leaked to another account")
+        server.request(f"/api/v1/mcp/pending-actions/{pending['id']}/reject", method="POST", token=owner)
+        require(not server.data("/api/v1/mcp/pending-actions", token=owner), "Rejected deletion remained pending")
+        still_visible = server.rpc(access, "tools/call", {"name": "get_tasks", "arguments": {}})
+        require(any(item["id"] == task_item["id"] for item in json.loads(still_visible["content"][0]["text"])),
+                "Rejecting deletion changed the task")
+        print("PASS deletion stays pending and rejection leaves the task intact", flush=True)
+
+        deletion = {"operation_id": str(uuid.uuid4()), "id": task_item["id"],
+                    "expected_version": completed["item"]["version"]}
+        result = server.rpc(access, "tools/call", {"name": "delete_item", "arguments": deletion})
+        pending = json.loads(result["content"][0]["text"])
+        require(pending["status"] == "PENDING", "Second deletion request was not queued")
+        approved = server.data(f"/api/v1/mcp/pending-actions/{pending['id']}/approve", method="POST", token=owner)
+        require(approved["status"] == "APPROVED", "Android approval did not apply deletion")
         updated = server.data("/api/v1/sync", token=owner, json_body=sync)["changes"]
         require(any(item["id"] == task_item["id"] and item["deleted"] for item in updated), "Task deletion missing from Android sync")
         require(any(item["id"] == note_item["id"] and item["content"]["title"] == updated_content["title"] for item in updated), "Note update missing from Android sync")
         require(any(item["content"]["kind"] == "habit_mark" for item in updated), "Habit mark missing from Android sync")
-        print("PASS MCP CRUD, habit tracking, note/task reads, idempotency, Android sync and account isolation", flush=True)
+        print("PASS MCP CRUD, Android-confirmed deletion, habit tracking, sync and account isolation", flush=True)
 
         server.request("/api/v1/account/chatgpt", method="DELETE", token=owner, expect=204)
         server.request("/mcp", token=access, json_body=basic_rpc, expect=401)
