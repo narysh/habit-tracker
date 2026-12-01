@@ -275,13 +275,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun approveMcpAction(request: PendingMcpAction)=resolveMcpAction(request,"approve")
     fun rejectMcpAction(request: PendingMcpAction)=resolveMcpAction(request,"reject")
     fun save(content: Content,id: String=UUID.randomUUID().toString(),after: ()->Unit = {}) {
-        val target=repository.value ?: return
         action {
+        val target=repository.value ?: app.repository()?.also { repository.value=it }
+            ?: error("Сначала войди в аккаунт, чтобы сохранить запись")
         target.save(content,id)
         withContext(Dispatchers.Main) { after() }
         }
     }
-    fun delete(item: Item) { val target=repository.value ?: return; action { target.save(item.content,item.id,true) } }
+    fun delete(item: Item) { action {
+        val target=repository.value ?: app.repository()?.also { repository.value=it }
+            ?: error("Сначала войди в аккаунт, чтобы удалить запись")
+        target.save(item.content,item.id,true)
+    } }
     fun complete(item: Item,completed: Boolean) { (item.content as? TaskContent)?.let { save(it.copy(completed=completed),item.id) } }
     fun mark(item: Item,date: LocalDate,completed: Boolean) { save(HabitMarkContent(item.id,date.toString(),completed),markId(item.id,date)) }
     fun resolve(conflict: Conflict,keepLocal: Boolean) { val target=repository.value ?: return; action { target.resolve(conflict,keepLocal) } }

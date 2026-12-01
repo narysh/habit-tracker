@@ -64,13 +64,42 @@ class FeatureIntegrationTest {
             vm.acceptShare(draft,true,requireMatchingOwner=true)
             assertNull("Unowned legacy draft must not be silently saved into a newly signed-in account",repo.dao.item(draft.id))
             vm.acceptShare(draft.copy(title="Подтверждённое название",text="Проверенный текст"),true)
-            withTimeout(15000) { while(repo.dao.item(draft.id)==null) delay(25) }
-            val saved=WireJson.decodeFromString<Item>(repo.dao.item(draft.id)!!.localJson).content as TaskContent
+            withTimeout(15000) { while(repo.dao.item(draft.id)==null && vm.message.value==null) delay(25) }
+            val savedRow=repo.dao.item(draft.id)
+            assertNotNull("Auto-save failed: ${vm.message.value}; repository=${app.repository()}; session=${vm.session.value?.userId}; owner=${draft.ownerUserId}",savedRow)
+            val saved=WireJson.decodeFromString<Item>(savedRow!!.localJson).content as TaskContent
             assertEquals("Подтверждённое название",saved.title)
             assertEquals("Проверенный текст",saved.description)
         } finally {
             app.shareInbox.remove(draft.id)
             vmOwner.viewModelStore.clear()
+            app.preferences.clearAccount()
+        }
+    }
+    @Test fun autoSaveDraftSurvivesRepositoryRestorationAfterSignIn()=runBlocking(Dispatchers.IO) {
+        app.preferences.clearAccount()
+        app.shareInbox.drafts.value.toList().forEach { app.shareInbox.remove(it.id) }
+        val owner=object: ViewModelStoreOwner { override val viewModelStore=ViewModelStore() }
+        val vm=ViewModelProvider(owner,ViewModelProvider.AndroidViewModelFactory.getInstance(app))
+            .get(AppViewModel::class.java)
+        val session=account()
+        val repo=Repository(app,session,false)
+        try {
+            vm.session.value=session
+            val link="habittracker://import/task?title=Repository%20restore%20regression"
+            app.shareInbox.receiveDraftLink(link)
+            val draft=app.shareInbox.drafts.value.single()
+
+            vm.acceptShare(draft,true,requireMatchingOwner=true)
+
+            withTimeout(15000) { while(repo.dao.item(draft.id)==null) delay(25) }
+            val saved=WireJson.decodeFromString<Item>(repo.dao.item(draft.id)!!.localJson).content as TaskContent
+            assertEquals("Repository restore regression",saved.title)
+            assertTrue("Successfully imported draft must leave the inbox",app.shareInbox.drafts.value.isEmpty())
+        } finally {
+            app.shareInbox.drafts.value.toList().forEach { app.shareInbox.remove(it.id) }
+            repo.database.close()
+            owner.viewModelStore.clear()
             app.preferences.clearAccount()
         }
     }
