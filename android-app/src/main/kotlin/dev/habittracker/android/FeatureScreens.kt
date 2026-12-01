@@ -180,6 +180,7 @@ private val shortDate=DateTimeFormatter.ofPattern("d MMM",Locale.forLanguageTag(
     var title by remember(draft.id){mutableStateOf(draft.title)};var text by remember(draft.id){mutableStateOf(draft.text)}
     FeatureDialog("Сохранить из другого приложения",cancel){
         ownerWarning?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+        draft.reviewWarning?.let { Text(it,color=MaterialTheme.colorScheme.error) }
         OutlinedTextField(title,{title=it},label={Text("Название")},modifier=Modifier.fillMaxWidth());OutlinedTextField(text,{text=it},label={Text("Текст или ссылка")},minLines=3,modifier=Modifier.fillMaxWidth());draft.files.forEach {Text("📎 ${it.name}")}
         when {
             draft.task != null -> Button(onClick={accept(draft.copy(title=title,text=text),true)},enabled=!busy && title.isNotBlank()){Text("Создать задачу")}

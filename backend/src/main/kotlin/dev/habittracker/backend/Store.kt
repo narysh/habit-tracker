@@ -15,6 +15,8 @@ import java.time.ZoneId
 import java.util.Locale
 import java.util.UUID
 
+internal const val MCP_APPROVAL_PAYLOAD_PURGE_BATCH_SIZE = 100
+
 data class Identity(val userId: String, val email: String, val scopes: Set<String>)
 internal data class OAuthPendingState(val request: AuthorizationRequest, val approvedUserId: String?)
 internal data class OAuthPendingCompletion(val request: AuthorizationRequest, val userId: String?)
@@ -594,6 +596,28 @@ class Store(
     }
     fun purgeDeletedAccountFiles(storage: AttachmentStorage): Int = tx { c -> purgeAccountFiles(c, storage) }
     fun queueUnlinkedAttachmentFiles(): Int = tx { c -> queueUnlinkedAttachmentFiles(c) }
+    /** Scrub retained MCP approval content without deleting operation-id tombstones. */
+    fun purgeMcpActionPayloads(limit: Int = MCP_APPROVAL_PAYLOAD_PURGE_BATCH_SIZE): Int = tx { c ->
+        require(limit in 1..1000)
+        c.prepareStatement("""WITH candidates AS (
+                SELECT id FROM pending_mcp_deletes
+                WHERE (original_content IS NOT NULL OR proposed_content IS NOT NULL)
+                  AND created_at <= now() - INTERVAL '7 days'
+                  AND (status <> 'PENDING' OR expires_at <= now())
+                ORDER BY created_at,id
+                LIMIT ?
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE pending_mcp_deletes AS pending
+            SET status=CASE WHEN pending.status='PENDING' THEN 'EXPIRED' ELSE pending.status END,
+                original_content=NULL,
+                proposed_content=NULL
+            FROM candidates
+            WHERE pending.id=candidates.id""").use { statement ->
+            statement.setInt(1,limit)
+            statement.executeUpdate()
+        }
+    }
     fun queueAttachmentCleanup(userId: String,storageKey: String,sizeBytes: Long) = tx { c ->
         require(UUID.fromString(storageKey).toString() == storageKey)
         UUID.fromString(userId)

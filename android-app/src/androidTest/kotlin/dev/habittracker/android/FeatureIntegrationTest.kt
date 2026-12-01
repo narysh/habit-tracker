@@ -242,17 +242,24 @@ class FeatureIntegrationTest {
         val link = Uri.parse("habittracker://import/note?title=Note%20from%20ChatGPT&text=Keep%20this%20idea")
         val intent = Intent(Intent.ACTION_VIEW, link).setPackage(app.packageName)
         assertEquals(MainActivity::class.java.name, intent.resolveActivity(app.packageManager)?.className)
+        val activityViewModel = AtomicReference<AppViewModel>()
         ActivityScenario.launch<MainActivity>(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)).use {
             it.onActivity { activity ->
+                activityViewModel.set(ViewModelProvider(activity).get(AppViewModel::class.java))
                 assertEquals("A note link must open the signed-in account",session.userId,
-                    ViewModelProvider(activity).get(AppViewModel::class.java).session.value?.userId)
+                    activityViewModel.get().session.value?.userId)
             }
-            withTimeout(45000) {
+            val saved = withTimeoutOrNull(45000) {
                 while (repo.dao.items().none {
                     (WireJson.decodeFromString<Item>(it.localJson).content as? NoteContent)?.title == "Note from ChatGPT"
-                } && app.shareInbox.error.value == null) delay(100)
+                } && app.shareInbox.error.value == null && activityViewModel.get().message.value == null) delay(100)
+                true
             }
-            assertNull(app.shareInbox.error.value)
+            assertNull("Link intake failed: ${app.shareInbox.error.value}",app.shareInbox.error.value)
+            val importedDraft = app.shareInbox.drafts.value.firstOrNull { it.title == "Note from ChatGPT" }
+            assertTrue("Note link was not saved; ViewModel message=${activityViewModel.get().message.value}; draft=$importedDraft; session=${activityViewModel.get().session.value?.userId}; expectedSession=${session.userId}; server=${app.preferences.url()}",saved == true && repo.dao.items().any {
+                (WireJson.decodeFromString<Item>(it.localJson).content as? NoteContent)?.title == "Note from ChatGPT"
+            })
             val note = repo.dao.items().map { WireJson.decodeFromString<Item>(it.localJson) }
                 .mapNotNull { it.content as? NoteContent }.single { it.title == "Note from ChatGPT" }
             assertEquals("Note from ChatGPT", note.title)
@@ -527,9 +534,9 @@ class FeatureIntegrationTest {
         val draft=app.shareInbox.drafts.value.single()
         assertFalse(draft.autoSave);assertNotNull(draft.task)
         ActivityScenario.launch(MainActivity::class.java).use {
-            compose.waitUntil(15000){compose.onAllNodesWithText("Сохранить").fetchSemanticsNodes().isNotEmpty()}
+            compose.waitUntil(15000){compose.onAllNodesWithText("Создать задачу").fetchSemanticsNodes().isNotEmpty()}
             assertNull(repo.dao.item(draft.id))
-            compose.onNodeWithText("Сохранить").performClick()
+            compose.onNodeWithText("Создать задачу").performClick()
             withTimeout(15000){while(repo.dao.item(draft.id)==null)delay(100)}
         }
         repo.database.close()

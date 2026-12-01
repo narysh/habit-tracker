@@ -62,8 +62,9 @@ fun Application.backendModule(settings: Settings, store: Store,social: SocialLog
             try {
                 val queued = store.queueUnlinkedAttachmentFiles()
                 val attempted = store.purgeDeletedAccountFiles(attachmentStorage)
+                val scrubbedMcpActions = store.purgeMcpActionPayloads()
                 store.purgeExpiredRateLimits()
-                if (queued == 64 || attempted == 64) continue
+                if (queued == 64 || attempted == 64 || scrubbedMcpActions == MCP_APPROVAL_PAYLOAD_PURGE_BATCH_SIZE) continue
             } catch (_: SQLException) {
                 logger.warn("Unlinked attachment cleanup paused until the database is available")
             }

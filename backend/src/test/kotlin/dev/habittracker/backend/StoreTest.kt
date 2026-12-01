@@ -78,6 +78,56 @@ class StoreTest {
         assertFalse(checkNotNull(store.get(owner.userId,expiringItem.id)).deleted)
         assertTrue(store.pendingMcpActions(owner.userId).none { it.id==expiring.id })
     }
+    @Test fun `MCP approval payload retention scrubs old terminal actions in bounded batches`() {
+        val owner=account()
+        val approvedItem=store.mutate(owner.userId,mutation(TaskContent("Approved secret"))).item!!
+        val approvedOperation=UUID.randomUUID().toString()
+        val approved=store.requestMcpDelete(owner.userId,approvedItem.id,approvedItem.version,approvedOperation)
+        store.approveMcpAction(owner.userId,approved.id)
+
+        val note=store.mutate(owner.userId,mutation(NoteContent("Private note","Original private text"))).item!!
+        val proposed=NoteContent("Private note","Replacement")
+        val updateOperation=UUID.randomUUID().toString()
+        val rejected=store.requestMcpUpdate(owner.userId,note.id,note.version,updateOperation,proposed)
+        store.rejectMcpAction(owner.userId,rejected.id)
+
+        val expiredItem=store.mutate(owner.userId,mutation(TaskContent("Expired secret"))).item!!
+        val expired=store.requestMcpDelete(owner.userId,expiredItem.id,expiredItem.version,UUID.randomUUID().toString())
+        val stillPendingItem=store.mutate(owner.userId,mutation(TaskContent("Still pending"))).item!!
+        val stillPending=store.requestMcpDelete(owner.userId,stillPendingItem.id,stillPendingItem.version,UUID.randomUUID().toString())
+        postgres.postgresDatabase.connection.use { c ->
+            c.prepareStatement("UPDATE pending_mcp_deletes SET created_at=now()-INTERVAL '8 days' WHERE id=?::uuid").use { p ->
+                for(id in listOf(approved.id,rejected.id,expired.id,stillPending.id)) { p.setString(1,id);p.addBatch() }
+                p.executeBatch()
+            }
+            c.prepareStatement("UPDATE pending_mcp_deletes SET expires_at=now()-INTERVAL '1 second' WHERE id=?::uuid").use { p ->
+                p.setString(1,expired.id);assertEquals(1,p.executeUpdate())
+            }
+            c.prepareStatement("UPDATE pending_mcp_deletes SET expires_at=now()+INTERVAL '30 days' WHERE id=?::uuid").use { p ->
+                p.setString(1,stillPending.id);assertEquals(1,p.executeUpdate())
+            }
+        }
+
+        assertEquals(2,store.purgeMcpActionPayloads(limit=2))
+        assertEquals(1,store.purgeMcpActionPayloads(limit=2))
+        assertEquals(0,store.purgeMcpActionPayloads(limit=2))
+        postgres.postgresDatabase.connection.use { c ->
+            c.prepareStatement("SELECT id::text,status,original_content::text,proposed_content::text FROM pending_mcp_deletes WHERE id=ANY(?::uuid[])").use { p ->
+                p.setArray(1,c.createArrayOf("uuid",arrayOf(approved.id,rejected.id,expired.id,stillPending.id)))
+                p.executeQuery().use { r ->
+                    val records=buildMap { while(r.next()) put(r.getString("id"),listOf(r.getString("status"),r.getString("original_content"),r.getString("proposed_content"))) }
+                    assertEquals(listOf("APPROVED",null,null),records[approved.id])
+                    assertEquals(listOf("REJECTED",null,null),records[rejected.id])
+                    assertEquals(listOf("EXPIRED",null,null),records[expired.id])
+                    assertEquals("PENDING",records[stillPending.id]?.get(0))
+                    assertNotNull(records[stillPending.id]?.get(1))
+                }
+            }
+        }
+        assertTrue(store.pendingMcpActions(owner.userId).any { it.id==stillPending.id })
+        assertEquals(approved.id,store.requestMcpDelete(owner.userId,approvedItem.id,approvedItem.version,approvedOperation).id)
+        assertFailsWith<ApiFailure> { store.requestMcpUpdate(owner.userId,note.id,note.version,updateOperation,proposed) }
+    }
     @Test fun `failed upload cleanup remains queued if account was deleted`() {
         val owner=account()
         store.deleteAccount(owner.userId,owner.token)
