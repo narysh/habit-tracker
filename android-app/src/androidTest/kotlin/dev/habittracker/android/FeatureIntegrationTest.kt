@@ -129,6 +129,9 @@ class FeatureIntegrationTest {
         val firstCopy=File(draft.files[0].path)
         val secondCopy=File(draft.files[1].path)
         assertTrue(secondCopy.delete())
+        // Keep this scenario on the explicit review/retry path so its edits are
+        // applied before the first local note is created.
+        app.shareInbox.updateDraft(draft.copy(autoSave=false))
 
         val owner=object: ViewModelStoreOwner { override val viewModelStore=ViewModelStore() }
         try {

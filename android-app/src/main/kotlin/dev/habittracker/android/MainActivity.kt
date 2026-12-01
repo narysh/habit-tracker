@@ -191,7 +191,7 @@ private fun Content.description(): String = when(this) {
     LaunchedEffect(shareError){shareError?.let {vm.message.value=it;vm.app.shareInbox.error.value=null}}
     val currentServerUrl = vm.app.preferences.url().trimEnd('/')
     val autoSaveDraft = incoming.firstOrNull {
-        it.linkImport && it.autoSave && it.ownerUserId == session?.userId &&
+        it.autoSave && it.ownerUserId == session?.userId &&
             it.ownerServerUrl?.trimEnd('/') == currentServerUrl && it.id !in failedAutoSaveDraftIds
     }
     LaunchedEffect(shortcut,session?.userId){if(shortcut && session!=null){feature="quick";vm.app.shortcut.value=false}}
@@ -303,7 +303,11 @@ private fun Content.description(): String = when(this) {
             !ownerMatches -> "Черновик создан в другом аккаунте или на другом сервере. Подтверди импорт, чтобы сохранить его здесь."
             else -> null
         }
-        ShareDraftDialog(draft, busy, warning, { value, asTask -> vm.acceptShare(value, asTask) }, { vm.app.shareInbox.remove(draft.id) })
+        ShareDraftDialog(draft, busy, warning, { value, asTask ->
+            val edited=value.copy(autoSave=false)
+            vm.app.shareInbox.updateDraft(edited)
+            vm.acceptShare(edited, asTask)
+        }, { vm.app.shareInbox.remove(draft.id) })
     }
     if(chooser) AlertDialog(onDismissRequest={chooser=false},title={Text("Добавить")},text={Column { listOf("Задачу","Привычку","Заметку").forEachIndexed { index,label -> TextButton(onClick={chooser=false;newItem(index+1)}) { Text(label) } } }},confirmButton={TextButton(onClick={chooser=false}) {Text("Закрыть")}})
     if(reauthenticationPrompt && session!=null) AlertDialog(

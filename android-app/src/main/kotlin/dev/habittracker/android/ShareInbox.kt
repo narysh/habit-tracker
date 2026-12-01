@@ -32,7 +32,6 @@ import java.time.ZoneId
     val reviewWarning: String? = null,
     val ownerUserId: String? = null,
     val ownerServerUrl: String? = null,
-    val linkImport: Boolean = false,
 )
 class ShareInbox(private val context: Context) {
     private val directory=File(context.filesDir,"incoming").apply {mkdirs()}
@@ -78,7 +77,7 @@ class ShareInbox(private val context: Context) {
         val note = content as? NoteContent
         val habit = content as? HabitContent
         val (ownerUserId, ownerServerUrl) = owner()
-        store(drafts.value + SharedDraft(id, content.title, task?.description ?: note?.text ?: habit?.description.orEmpty(), emptyList(), task, note, autoSave = true, habit = habit, ownerUserId = ownerUserId, ownerServerUrl = ownerServerUrl, linkImport = true))
+        store(drafts.value + SharedDraft(id, content.title, task?.description ?: note?.text ?: habit?.description.orEmpty(), emptyList(), task, note, autoSave = true, habit = habit, ownerUserId = ownerUserId, ownerServerUrl = ownerServerUrl))
     }
     @Synchronized fun receive(intent: Intent) {
         require(intent.action in setOf(Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE))
@@ -158,5 +157,9 @@ class ShareInbox(private val context: Context) {
         return SharedDraft("", title, text, emptyList(), note = note, autoSave = true)
     }
 
+    @Synchronized fun updateDraft(updated: SharedDraft) {
+        require(drafts.value.any { it.id==updated.id }) { "Черновик больше не найден" }
+        store(drafts.value.map { if(it.id==updated.id) updated else it })
+    }
     @Synchronized fun remove(id: String){val draft=drafts.value.firstOrNull {it.id==id} ?: return;store(drafts.value.filterNot {it.id==id});draft.files.forEach {File(it.path).delete()}}
 }
