@@ -59,13 +59,16 @@ class Server:
             handlers.append(HTTPSHandler(context=ssl._create_unverified_context()))
         self.http = build_opener(*handlers)
 
-    def request(self, path, *, method=None, json_body=None, form=None, token=None, expect=200, accept=None):
+    def request(self, path, *, method=None, json_body=None, form=None, raw_body=None,
+                content_type=None, token=None, expect=200, accept=None):
         headers = {}
         if token:
             headers["Authorization"] = "Bearer " + token
         if accept:
             headers["Accept"] = accept
             headers["MCP-Protocol-Version"] = "2025-11-25"
+        require(sum(value is not None for value in (json_body, form, raw_body)) <= 1,
+                "Supply only one request body")
         body = None
         if json_body is not None:
             body = json.dumps(json_body).encode()
@@ -73,6 +76,9 @@ class Server:
         if form is not None:
             body = urlencode(form).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if raw_body is not None:
+            body = raw_body
+            headers["Content-Type"] = content_type or "application/octet-stream"
         request = Request(self.origin + path, data=body, headers=headers, method=method)
         try:
             response = self.http.open(request, timeout=20)
@@ -177,6 +183,31 @@ def smoke(server, client_id, secret, callback, challenge):
         require(note_content["title"] == note["title"] and note_content["text"] == note["text"], "Note title or text changed during sync")
         require(habit_item["content"]["title"] == habit["title"], "Habit title changed during sync")
         require(not server.data("/api/v1/sync", token=other, json_body=sync)["changes"], "Task or note leaked to a different account")
+
+        attachment_id = str(uuid.uuid4())
+        attachment_bytes = b"synthetic attachment payload"
+        attachment_content = dict(note_content)
+        attachment_content["attachmentIds"] = [attachment_id]
+        attachment_mutation = server.data("/api/v1/mutations", token=owner, json_body={
+            "operationId": str(uuid.uuid4()), "itemId": note_item["id"],
+            "baseVersion": note_item["version"], "content": attachment_content,
+        })
+        require(attachment_mutation["status"] == "APPLIED", "Linking a note attachment failed")
+        note_item = attachment_mutation["item"]
+        note_content = note_item["content"]
+        upload_query = urlencode({"noteId": note_item["id"], "name": "smoke.txt", "mediaType": "text/plain"})
+        uploaded = server.data(f"/api/v1/attachments/{attachment_id}?{upload_query}", method="PUT",
+                               raw_body=attachment_bytes, content_type="text/plain", token=owner)
+        require(uploaded["size"] == len(attachment_bytes), "Attachment upload metadata changed")
+        metadata = server.data(f"/api/v1/notes/{note_item['id']}/attachments", token=owner)
+        require(len(metadata) == 1 and metadata[0]["id"] == attachment_id, "Attachment metadata missing from its note")
+        server.request(f"/api/v1/attachments/{attachment_id}", token=other, expect=404)
+        fetched = server.rpc(access, "tools/call", {"name": "get_attachment", "arguments": {"id": attachment_id}})
+        blobs = [part["resource"]["blob"] for part in fetched["content"] if "resource" in part]
+        require(len(blobs) == 1 and base64.b64decode(blobs[0]) == attachment_bytes,
+                "Explicit MCP attachment fetch did not return the uploaded file")
+        print("PASS attachment upload, ownership isolation and explicit MCP fetch", flush=True)
+
         listing = server.rpc(access, "tools/call", {"name": "get_tasks", "arguments": {}})
         require([item["id"] for item in json.loads(listing["content"][0]["text"])] == [task_item["id"]], "MCP listing omitted the task or exposed the note")
         for name in ("get_notes", "get_habits"):
