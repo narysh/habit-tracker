@@ -217,13 +217,23 @@ class FeatureIntegrationTest {
         val link = Uri.parse("habittracker://import/task?title=Draft%20from%20ChatGPT&date=2027-01-20&time=18%3A00")
         val intent = Intent(Intent.ACTION_VIEW, link).setPackage(app.packageName)
         assertEquals(MainActivity::class.java.name, intent.resolveActivity(app.packageManager)?.className)
+        val activityViewModel = AtomicReference<AppViewModel>()
         ActivityScenario.launch<MainActivity>(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)).use {
-            withTimeout(45000) {
+            it.onActivity { activity ->
+                activityViewModel.set(ViewModelProvider(activity).get(AppViewModel::class.java))
+                assertEquals("A task link must open the signed-in account",session.userId,activityViewModel.get().session.value?.userId)
+            }
+            val saved = withTimeoutOrNull(45000) {
                 while (repo.dao.items().none {
                     (WireJson.decodeFromString<Item>(it.localJson).content as? TaskContent)?.title == "Draft from ChatGPT"
-                } && app.shareInbox.error.value == null) delay(100)
+                } && app.shareInbox.error.value == null && activityViewModel.get().message.value == null) delay(100)
+                true
             }
-            assertNull(app.shareInbox.error.value)
+            assertNull("Link intake failed: ${app.shareInbox.error.value}",app.shareInbox.error.value)
+            val importedDraft = app.shareInbox.drafts.value.firstOrNull { it.title == "Draft from ChatGPT" }
+            assertTrue("Task link was not saved; ViewModel message=${activityViewModel.get().message.value}; draft=$importedDraft; session=${activityViewModel.get().session.value?.userId}; expectedSession=${session.userId}; server=${app.preferences.url()}",saved == true && repo.dao.items().any {
+                (WireJson.decodeFromString<Item>(it.localJson).content as? TaskContent)?.title == "Draft from ChatGPT"
+            })
             val task = repo.dao.items().map { WireJson.decodeFromString<Item>(it.localJson) }
                 .mapNotNull { it.content as? TaskContent }.single { it.title == "Draft from ChatGPT" }
             assertEquals("Draft from ChatGPT", task.title)
@@ -283,15 +293,17 @@ class FeatureIntegrationTest {
             scenario.onActivity { activity ->
                 activityViewModel.set(ViewModelProvider(activity).get(AppViewModel::class.java))
             }
-            withTimeout(45000) {
+            val saved = withTimeoutOrNull(45000) {
                 while (repo.dao.items().none {
                     (WireJson.decodeFromString<Item>(it.localJson).content as? HabitContent)?.title == title
                 } && app.shareInbox.error.value == null && activityViewModel.get().message.value == null) delay(100)
+                true
             }
             assertNull("Link intake failed: ${app.shareInbox.error.value}", app.shareInbox.error.value)
+            val importedDraft = app.shareInbox.drafts.value.firstOrNull { it.title == title }
             assertTrue(
-                "Habit was not saved; ViewModel message=${activityViewModel.get().message.value}; drafts=${app.shareInbox.drafts.value}",
-                repo.dao.items().any {
+                "Habit link was not saved; ViewModel message=${activityViewModel.get().message.value}; draft=$importedDraft; session=${activityViewModel.get().session.value?.userId}; expectedSession=${session.userId}; owner=${importedDraft?.ownerUserId}/${importedDraft?.ownerServerUrl}; currentServer=${app.preferences.url()}",
+                saved == true && repo.dao.items().any {
                     (WireJson.decodeFromString<Item>(it.localJson).content as? HabitContent)?.title == title
                 },
             )

@@ -97,7 +97,7 @@ class ReminderActionReceiver: BroadcastReceiver(){override fun onReceive(context
     val prefs=context.getSharedPreferences("reminders",Context.MODE_PRIVATE)
     if(intent.getStringExtra("action")=="done"){
         prefs.edit().remove("snooze:$id").apply()
-        when(content){is TaskContent->repo.save(content.copy(completed=true),id);is HabitContent->{val date=LocalDate.now(zone);if(content.isDue(date))repo.save(HabitMarkContent(id,date.toString()),markId(id,date))};else->Unit}
+        when(content){is TaskContent->repo.save(content.copy(completed=true),id);is HabitContent->{val date=LocalDate.now(zone);if(content.isDue(date))repo.save(HabitMarkContent(id,date.toString()),markId(id,date))}}
     }else{
         val now=ZonedDateTime.now(zone);val target=if(intent.getStringExtra("action")=="tomorrow")now.plusDays(1).toInstant()else now.plusHours(1).toInstant()
         prefs.edit().putLong("snooze:$id",target.toEpochMilli()).apply();Reminders.reschedule(context,repo)
