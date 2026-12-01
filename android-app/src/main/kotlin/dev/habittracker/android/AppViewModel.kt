@@ -55,7 +55,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             combine(app.shareInbox.drafts,session) { drafts,activeSession ->
                 val currentUrl=app.preferences.url().trimEnd('/')
                 drafts.firstOrNull {
-                    it.autoSave && activeSession!=null && it.ownerUserId==activeSession.userId &&
+                    it.linkImport && it.autoSave && activeSession!=null && it.ownerUserId==activeSession.userId &&
                         it.ownerServerUrl?.trimEnd('/')==currentUrl && it.id !in failedAutoSaveDraftIds.value
                 }
             }.distinctUntilChangedBy { it?.id }

@@ -191,7 +191,7 @@ private fun Content.description(): String = when(this) {
     LaunchedEffect(shareError){shareError?.let {vm.message.value=it;vm.app.shareInbox.error.value=null}}
     val currentServerUrl = vm.app.preferences.url().trimEnd('/')
     val autoSaveDraft = incoming.firstOrNull {
-        it.autoSave && it.ownerUserId == session?.userId &&
+        it.linkImport && it.autoSave && it.ownerUserId == session?.userId &&
             it.ownerServerUrl?.trimEnd('/') == currentServerUrl && it.id !in failedAutoSaveDraftIds
     }
     LaunchedEffect(shortcut,session?.userId){if(shortcut && session!=null){feature="quick";vm.app.shortcut.value=false}}

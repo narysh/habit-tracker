@@ -32,6 +32,7 @@ import java.time.ZoneId
     val reviewWarning: String? = null,
     val ownerUserId: String? = null,
     val ownerServerUrl: String? = null,
+    val linkImport: Boolean = false,
 )
 class ShareInbox(private val context: Context) {
     private val directory=File(context.filesDir,"incoming").apply {mkdirs()}
@@ -77,7 +78,7 @@ class ShareInbox(private val context: Context) {
         val note = content as? NoteContent
         val habit = content as? HabitContent
         val (ownerUserId, ownerServerUrl) = owner()
-        store(drafts.value + SharedDraft(id, content.title, task?.description ?: note?.text ?: habit?.description.orEmpty(), emptyList(), task, note, autoSave = true, habit = habit, ownerUserId = ownerUserId, ownerServerUrl = ownerServerUrl))
+        store(drafts.value + SharedDraft(id, content.title, task?.description ?: note?.text ?: habit?.description.orEmpty(), emptyList(), task, note, autoSave = true, habit = habit, ownerUserId = ownerUserId, ownerServerUrl = ownerServerUrl, linkImport = true))
     }
     @Synchronized fun receive(intent: Intent) {
         require(intent.action in setOf(Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE))
