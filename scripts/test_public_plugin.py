@@ -4,11 +4,13 @@
 import argparse
 import base64
 import hashlib
+import ipaddress
 from datetime import date
 from html.parser import HTMLParser
 import json
 import os
 import secrets
+import ssl
 import sys
 import uuid
 from urllib.error import HTTPError
@@ -50,9 +52,12 @@ def require(condition, message):
 
 
 class Server:
-    def __init__(self, origin):
+    def __init__(self, origin, insecure_loopback_tls=False):
         self.origin = origin
-        self.http = build_opener(NoRedirect())
+        handlers = [NoRedirect()]
+        if insecure_loopback_tls:
+            handlers.append(HTTPSHandler(context=ssl._create_unverified_context()))
+        self.http = build_opener(*handlers)
 
     def request(self, path, *, method=None, json_body=None, form=None, token=None, expect=200, accept=None):
         headers = {}
@@ -225,14 +230,22 @@ def main():
     parser.add_argument("--client-id", default="habit-tracker-chatgpt")
     parser.add_argument("--callback", default="https://chatgpt.com/connector_platform_oauth_redirect")
     parser.add_argument("--challenge")
+    parser.add_argument("--allow-insecure-loopback-tls", action="store_true",
+                        help="test-only: accept the self-signed certificate for a loopback HTTPS test server")
     args = parser.parse_args()
     origin = urlsplit(args.origin.rstrip("/"))
     callback = urlsplit(args.callback)
     secret = os.environ.get("HABIT_SMOKE_CLIENT_SECRET", "")
     require(origin.scheme == "https" and origin.hostname and not (origin.username or origin.password or origin.path or origin.query or origin.fragment), "Supply an HTTPS origin without a path or credentials")
+    if args.allow_insecure_loopback_tls:
+        try:
+            loopback = ipaddress.ip_address(origin.hostname).is_loopback
+        except ValueError:
+            loopback = origin.hostname.lower() == "localhost"
+        require(loopback, "Insecure TLS is allowed only for a loopback HTTPS origin")
     require(callback.scheme == "https" and callback.netloc == "chatgpt.com" and not (callback.query or callback.fragment), "Supply the exact ChatGPT callback")
     require(len(secret) >= 32, "Set HABIT_SMOKE_CLIENT_SECRET in the local environment")
-    smoke(Server(origin.geturl()), args.client_id, secret, args.callback, args.challenge)
+    smoke(Server(origin.geturl(), args.allow_insecure_loopback_tls), args.client_id, secret, args.callback, args.challenge)
 
 
 if __name__ == "__main__":

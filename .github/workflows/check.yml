@@ -35,6 +35,46 @@ jobs:
             shared/build/reports/tests/test
             backend/build/reports/tests/test
             mcp-probe/build/reports/tests/test
+      - name: Smoke test public MCP OAuth and CRUD over synthetic HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .local
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout .local/plugin-test.key -out .local/plugin-test.crt \
+            -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
+            >/dev/null 2>&1
+          FEATURE_TEST_PLUGIN=true bash gradlew :backend:runFeatureTests --no-daemon \
+            > "$RUNNER_TEMP/plugin-feature-backend.log" 2>&1 &
+          backend_pid=$!
+          TEST_TLS_KEY="$PWD/.local/plugin-test.key" TEST_TLS_CERT="$PWD/.local/plugin-test.crt" \
+            node scripts/test_plugin_tls_proxy.mjs > "$RUNNER_TEMP/plugin-test-proxy.log" 2>&1 &
+          proxy_pid=$!
+          cleanup() {
+            kill "$proxy_pid" "$backend_pid" 2>/dev/null || true
+            wait "$proxy_pid" "$backend_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          ready=false
+          for attempt in $(seq 1 120); do
+            if curl --fail --silent http://127.0.0.1:18082/readyz >/dev/null && \
+               curl --insecure --fail --silent https://127.0.0.1:18443/health >/dev/null; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "$backend_pid" 2>/dev/null || ! kill -0 "$proxy_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/plugin-feature-backend.log" "$RUNNER_TEMP/plugin-test-proxy.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" != true ]; then
+            cat "$RUNNER_TEMP/plugin-feature-backend.log" "$RUNNER_TEMP/plugin-test-proxy.log"
+            exit 1
+          fi
+          HABIT_SMOKE_CLIENT_SECRET='feature-test-only-feature-test-only-feature-test-only-' \
+            python scripts/test_public_plugin.py https://127.0.0.1:18443 \
+              --allow-insecure-loopback-tls --challenge synthetic-domain-challenge
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 45
